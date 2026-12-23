@@ -38,6 +38,27 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS life_phase_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            payload TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            color TEXT NOT NULL DEFAULT '#ffffff',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        )
+        """
+    )
     return connection
 
 
@@ -99,3 +120,81 @@ def save_goals(goals: list[dict[str, Any]]) -> None:
             "INSERT INTO goals (sort_order, payload) VALUES (?, ?)",
             [(index, json.dumps(goal, ensure_ascii=False)) for index, goal in enumerate(goals)],
         )
+
+
+def load_life_phase_config() -> dict[str, Any] | None:
+    """Load saved life-phase configuration from SQLite, or None if not saved yet."""
+    with closing(_connect()) as connection, connection:
+        row = connection.execute("SELECT payload FROM life_phase_config WHERE id = 1").fetchone()
+    if row is None:
+        return None
+    data = json.loads(row["payload"])
+    return data if isinstance(data, dict) else None
+
+
+def save_life_phase_config(config: dict[str, Any]) -> None:
+    """Persist life-phase configuration atomically."""
+    payload = json.dumps(config, ensure_ascii=False)
+    with closing(_connect()) as connection, connection:
+        connection.execute(
+            """
+            INSERT INTO life_phase_config (id, payload) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+            """,
+            (payload,),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Notes persistence
+# ---------------------------------------------------------------------------
+
+def load_notes() -> list[dict[str, Any]]:
+    """Return all notes ordered: pinned first, then by most recently updated."""
+    with closing(_connect()) as connection, connection:
+        rows = connection.execute(
+            "SELECT id, title, content, color, pinned, created_at, updated_at "
+            "FROM notes ORDER BY pinned DESC, updated_at DESC"
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "title": row["title"],
+            "content": row["content"],
+            "color": row["color"],
+            "pinned": bool(row["pinned"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row in rows
+    ]
+
+
+def create_note(title: str, content: str, color: str = "#ffffff", pinned: bool = False) -> int:
+    """Insert a new note and return its id."""
+    with closing(_connect()) as connection, connection:
+        cursor = connection.execute(
+            "INSERT INTO notes (title, content, color, pinned) VALUES (?, ?, ?, ?)",
+            (title.strip(), content, color, int(pinned)),
+        )
+        return cursor.lastrowid  # type: ignore[return-value]
+
+
+def update_note(note_id: int, title: str, content: str, color: str, pinned: bool) -> None:
+    """Update an existing note by id."""
+    with closing(_connect()) as connection, connection:
+        connection.execute(
+            """
+            UPDATE notes
+            SET title = ?, content = ?, color = ?, pinned = ?,
+                updated_at = datetime('now','localtime')
+            WHERE id = ?
+            """,
+            (title.strip(), content, color, int(pinned), note_id),
+        )
+
+
+def delete_note(note_id: int) -> None:
+    """Delete a note by id."""
+    with closing(_connect()) as connection, connection:
+        connection.execute("DELETE FROM notes WHERE id = ?", (note_id,))

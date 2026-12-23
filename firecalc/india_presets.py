@@ -231,3 +231,244 @@ def nps_projected_corpus(
         "est_monthly_pension": est_monthly_annuity_pension,
     }
 
+
+SCHOOL_TYPE_COSTS: dict[str, dict[str, int]] = {
+    "Private (South India)": {
+        "infant": 15000,
+        "pre_primary": 12000,
+        "primary": 15000,
+        "middle": 22000,
+        "board_coaching": 35000,
+    },
+    "Premium / International": {
+        "infant": 22000,
+        "pre_primary": 25000,
+        "primary": 32000,
+        "middle": 42000,
+        "board_coaching": 55000,
+    },
+    "Govt / Aided": {
+        "infant": 8000,
+        "pre_primary": 3000,
+        "primary": 4000,
+        "middle": 6000,
+        "board_coaching": 15000,
+    },
+}
+
+COLLEGE_STREAM_MONTHLY_COSTS: dict[str, int] = {
+    "Engineering / Tech (Private)": 30000,
+    "Medical (Private MBBS)": 95000,
+    "NIT / IIT / Govt": 15000,
+    "Commerce / Arts": 12000,
+    "Abroad UG": 120000,
+}
+
+
+def default_life_phase_config() -> dict[str, Any]:
+    """Return default checkbox-driven configuration for dynamic life-phase expenses."""
+    return {
+        "enable_children": False,
+        "num_children": 1,
+        "children": [
+            {
+                "name": "Child 1",
+                "age": 3,
+                "school_type": "Private (South India)",
+                "college_stream": "Engineering / Tech (Private)",
+                "edu_inflation_pct": 10.0,
+            }
+        ],
+        "enable_medical": False,
+        "med_50_60_monthly": 8000,
+        "med_60_70_monthly": 15000,
+        "med_70_plus_monthly": 30000,
+        "med_inflation_pct": 11.0,
+        "enable_parents": False,
+        "parents_monthly": 15000,
+        "parents_start_age": 42,
+        "parents_end_age": 65,
+        "parents_inflation_pct": 8.0,
+        "enable_loan_transition": False,
+        "loan_emi_monthly": 35000,
+        "loan_end_age": 48,
+        "enable_milestones": False,
+        "child_wedding_cost": 2000000,
+        "child_wedding_parent_age": 58,
+        "abroad_pg_cost": 0,
+        "abroad_pg_parent_age": 55,
+        "milestone_inflation_pct": 8.0,
+        "enable_lifestyle_adjustments": False,
+        "post_retire_work_drop_monthly": 10000,
+        "early_retire_travel_monthly": 15000,
+        "travel_end_age": 65,
+        "lifestyle_inflation_pct": 6.0,
+    }
+
+
+def build_life_phases_from_config(
+    config: dict[str, Any],
+    current_age: int,
+    retirement_age: int,
+) -> list[Any]:
+    """Convert checkbox-driven life-phase configuration into LifePhase objects."""
+    from firecalc.calculations import LifePhase
+
+    phases: list[LifePhase] = []
+
+    if config.get("enable_children"):
+        children = config.get("children", [])
+        num_children = int(config.get("num_children", len(children)))
+        for idx in range(min(num_children, len(children))):
+            child = children[idx]
+            child_name = str(child.get("name") or f"Child {idx + 1}")
+            child_age = int(child.get("age", 3))
+            school_type = str(child.get("school_type", "Private (South India)"))
+            college_stream = str(child.get("college_stream", "Engineering / Tech (Private)"))
+            edu_inf = float(child.get("edu_inflation_pct", 10.0)) / 100.0
+            school_costs = SCHOOL_TYPE_COSTS.get(school_type, SCHOOL_TYPE_COSTS["Private (South India)"])
+            college_monthly = COLLEGE_STREAM_MONTHLY_COSTS.get(college_stream, 30000)
+
+            stages = [
+                ("Infant / Daycare (0-2)", 0, 3, school_costs["infant"]),
+                ("Pre-Primary (3-5)", 3, 6, school_costs["pre_primary"]),
+                ("Primary School (6-10)", 6, 11, school_costs["primary"]),
+                ("Middle School (11-15)", 11, 16, school_costs["middle"]),
+                ("Board + Coaching (16-18)", 16, 19, school_costs["board_coaching"]),
+                (f"College UG ({college_stream})", 19, 23, college_monthly),
+            ]
+            for stage_label, c_start, c_end, monthly_amt in stages:
+                p_start = current_age + (c_start - child_age)
+                p_end = current_age + (c_end - child_age)
+                if p_end <= current_age or monthly_amt <= 0:
+                    continue
+                phases.append(
+                    LifePhase(
+                        name=f"{child_name}: {stage_label}",
+                        start_age=max(current_age, p_start),
+                        end_age=p_end,
+                        monthly_amount=float(monthly_amt),
+                        annual_inflation=edu_inf,
+                        category_group="Children & Education",
+                        enabled=True,
+                    )
+                )
+
+    if config.get("enable_medical"):
+        med_inf = float(config.get("med_inflation_pct", 11.0)) / 100.0
+        med_bands = [
+            ("Medical Escalation (50-60)", 50, 60, float(config.get("med_50_60_monthly", 8000))),
+            ("Medical Escalation (60-70)", 60, 70, float(config.get("med_60_70_monthly", 15000))),
+            ("Medical & Elder Care (70+)", 70, 120, float(config.get("med_70_plus_monthly", 30000))),
+        ]
+        for label, s_age, e_age, amt in med_bands:
+            if amt > 0:
+                phases.append(
+                    LifePhase(
+                        name=label,
+                        start_age=s_age,
+                        end_age=e_age,
+                        monthly_amount=amt,
+                        annual_inflation=med_inf,
+                        category_group="Medical (50+)",
+                        enabled=True,
+                    )
+                )
+
+    if config.get("enable_parents"):
+        p_amt = float(config.get("parents_monthly", 15000))
+        p_start = int(config.get("parents_start_age", 42))
+        p_end = int(config.get("parents_end_age", 65))
+        p_inf = float(config.get("parents_inflation_pct", 8.0)) / 100.0
+        if p_amt > 0 and p_end > p_start:
+            phases.append(
+                LifePhase(
+                    name="Parents / In-Laws Care",
+                    start_age=p_start,
+                    end_age=p_end,
+                    monthly_amount=p_amt,
+                    annual_inflation=p_inf,
+                    category_group="Parents Care",
+                    enabled=True,
+                )
+            )
+
+    if config.get("enable_loan_transition"):
+        emi = float(config.get("loan_emi_monthly", 35000))
+        end_age = int(config.get("loan_end_age", 48))
+        if emi > 0:
+            phases.append(
+                LifePhase(
+                    name="Home Loan Paid Off (EMI Freed)",
+                    start_age=end_age,
+                    end_age=120,
+                    monthly_amount=-emi,
+                    annual_inflation=0.0,
+                    category_group="Loan / EMI Freed",
+                    enabled=True,
+                )
+            )
+
+    if config.get("enable_milestones"):
+        m_inf = float(config.get("milestone_inflation_pct", 8.0)) / 100.0
+        wedding_cost = float(config.get("child_wedding_cost", 0))
+        wedding_age = int(config.get("child_wedding_parent_age", 58))
+        if wedding_cost > 0:
+            phases.append(
+                LifePhase(
+                    name="Child Wedding Milestone",
+                    start_age=wedding_age,
+                    end_age=wedding_age + 1,
+                    monthly_amount=wedding_cost / 12.0,
+                    annual_inflation=m_inf,
+                    category_group="One-Time Milestones",
+                    enabled=True,
+                )
+            )
+        pg_cost = float(config.get("abroad_pg_cost", 0))
+        pg_age = int(config.get("abroad_pg_parent_age", 55))
+        if pg_cost > 0:
+            phases.append(
+                LifePhase(
+                    name="Abroad PG / Higher Studies",
+                    start_age=pg_age,
+                    end_age=pg_age + 1,
+                    monthly_amount=pg_cost / 12.0,
+                    annual_inflation=m_inf,
+                    category_group="One-Time Milestones",
+                    enabled=True,
+                )
+            )
+
+    if config.get("enable_lifestyle_adjustments"):
+        l_inf = float(config.get("lifestyle_inflation_pct", 6.0)) / 100.0
+        work_drop = float(config.get("post_retire_work_drop_monthly", 10000))
+        travel_boost = float(config.get("early_retire_travel_monthly", 15000))
+        travel_end = int(config.get("travel_end_age", 65))
+        if work_drop > 0:
+            phases.append(
+                LifePhase(
+                    name="Work-Related Expense Drop",
+                    start_age=retirement_age,
+                    end_age=120,
+                    monthly_amount=-work_drop,
+                    annual_inflation=l_inf,
+                    category_group="Lifestyle Adjustments",
+                    enabled=True,
+                )
+            )
+        if travel_boost > 0 and travel_end > retirement_age:
+            phases.append(
+                LifePhase(
+                    name="Early Retirement Travel",
+                    start_age=retirement_age,
+                    end_age=travel_end,
+                    monthly_amount=travel_boost,
+                    annual_inflation=l_inf,
+                    category_group="Lifestyle Adjustments",
+                    enabled=True,
+                )
+            )
+
+    return phases
+

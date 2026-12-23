@@ -12,25 +12,43 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
+import importlib
+import firecalc.calculations
+
+importlib.reload(firecalc.calculations)
+
 from firecalc.calculations import (
     Expense,
+    LifePhase,
     annual_expense_total,
     cagr,
+    cost_basis_fraction,
     earliest_fire_age_trajectory,
     emi_payment,
     emi_schedule,
     goal_future_cost,
     home_loan_tax_benefit,
+    invested_principal_at_year,
     monthly_sip_for_target,
+    phased_annual_expense,
+    phased_earliest_fire_age_trajectory,
+    phased_expense_breakdown_at_age,
+    phased_required_swp_corpus,
     prepayment_savings,
+    project_monthly_swp,
+    project_phased_monthly_swp,
     project_portfolio,
     projected_annual_expense,
-    project_monthly_swp,
     required_monthly_swp_corpus,
+    required_sip_for_corpus,
     wealth_multiplier_table,
     xirr,
 )
 from firecalc.india_presets import (
+    COLLEGE_STREAM_MONTHLY_COSTS,
+    SCHOOL_TYPE_COSTS,
+    build_life_phases_from_config,
+    default_life_phase_config,
     get_indian_expense_presets,
     get_indian_goal_presets,
     epf_projected_balance,
@@ -39,7 +57,19 @@ from firecalc.india_presets import (
 )
 from firecalc.assistant import build_assistant_graph
 from firecalc.tax import return_after_fee_drag
-from firecalc.storage import DATABASE_PATH, load_expenses, save_expenses, load_goals, save_goals
+from firecalc.storage import (
+    DATABASE_PATH,
+    load_expenses,
+    load_goals,
+    load_life_phase_config,
+    load_notes,
+    create_note,
+    update_note,
+    delete_note,
+    save_expenses,
+    save_goals,
+    save_life_phase_config,
+)
 
 
 st.set_page_config(page_title="India FIRE Planner", page_icon="🌱", layout="wide")
@@ -55,7 +85,7 @@ DEFAULT_ASSUMPTION_KEYS = [
     "annual_ltcg_exemption", "ltcg_tax_rate_pct", "general_inflation_pct",
     "investment_monthly_expenses", "retirement_lifestyle_pct", "retirement_years",
     "investment_expense_basis", "current_age", "retirement_age",
-    "cagr_change_pct", "inflation_change_pct",
+    "cagr_change_pct", "inflation_change_pct", "use_phase_aware_corpus",
 ]
 
 # Edit these lists to change the model choices shown in the provider dropdown.
@@ -126,10 +156,17 @@ for state_key, state_default in {
     "investment_expense_basis": "Manual monthly expenses",
     "current_age": 35,
     "retirement_age": 60,
+    "use_phase_aware_corpus": False,
     "planner_section": "Investments & Retirement",
 }.items():
     if state_key not in st.session_state:
         st.session_state[state_key] = state_default
+if "life_phase_config" not in st.session_state:
+    try:
+        saved_lp = load_life_phase_config()
+        st.session_state.life_phase_config = saved_lp if saved_lp is not None else default_life_phase_config()
+    except sqlite3.Error:
+        st.session_state.life_phase_config = default_life_phase_config()
 if "goals" not in st.session_state:
     try:
         st.session_state.goals = load_goals()
@@ -178,6 +215,7 @@ export_data = {
     "expenses": st.session_state.expenses,
     "assumptions": {key: st.session_state[key] for key in DEFAULT_ASSUMPTION_KEYS},
     "goals": st.session_state.goals,
+    "life_phase_config": st.session_state.life_phase_config,
 }
 def select_page(section: str) -> None:
     st.session_state.planner_section = section
@@ -218,10 +256,12 @@ st.sidebar.markdown(
 )
 nav_items = [
     ("Investments & Retirement", "📈", "nav_investments"),
+    ("Life Phases", "🧬", "nav_life_phases"),
     ("Wealth Multiplier", "🚀", "nav_wealth"),
     ("Loans & EMI", "🏦", "nav_emi"),
     ("Spending", "🧾", "nav_spending"),
     ("Goals", "🎯", "nav_goals"),
+    ("Notes", "📝", "nav_notes"),
 ]
 for section, icon, button_key in nav_items:
     st.sidebar.button(
@@ -321,6 +361,11 @@ with st.sidebar.expander("Portable plan backup", expanded=False):
                 if key in allowed_assumptions:
                     st.session_state[key] = value
             st.session_state.goals = imported_goals
+            if isinstance(imported.get("life_phase_config"), dict):
+                merged_lp = default_life_phase_config()
+                merged_lp.update(imported["life_phase_config"])
+                st.session_state.life_phase_config = merged_lp
+            st.session_state.pop("goals_data_editor", None)
             st.session_state.planner_section = "Investments & Retirement"
             st.rerun()
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -436,31 +481,6 @@ def selected_expense_model() -> tuple[list[Expense], float]:
     return all_expenses, annual_expense_total(all_expenses)
 
 
-def invested_principal_at_year(
-    current_portfolio: float,
-    monthly_sip: float,
-    years: int,
-    annual_step_up: float,
-    annual_lump_sum: float,
-) -> float:
-    """Track current value as starting basis plus future invested contributions."""
-    principal = current_portfolio
-    contribution = monthly_sip
-    for month in range(1, int(round(years * 12)) + 1):
-        principal += contribution
-        if month % 12 == 0:
-            principal += annual_lump_sum
-            contribution *= 1 + annual_step_up
-    return principal
-
-
-def cost_basis_fraction(invested_principal: float, portfolio_value: float) -> float:
-    """Estimate the cost-basis share of a balance; unknown historic gain is excluded."""
-    if portfolio_value <= 0:
-        return 1.0
-    return min(1.0, max(0.0, invested_principal / portfolio_value))
-
-
 def monthly_swp_streams(
     expenses: list[Expense], years_until_retirement: float, general_inflation: float,
     lifestyle_pct: float, inflation_adjustment: float = 0.0,
@@ -524,11 +544,100 @@ def add_goal_callback() -> None:
         "inflation": st.session_state.goal_inflation_input_pct / 100,
         "return": st.session_state.goal_return_input_pct / 100,
     })
+    st.session_state.pop("goals_data_editor", None)
     st.session_state.goal_name_input = ""
     st.session_state.goal_beneficiary_input = ""
     st.session_state.goal_cost_input = 0
     st.session_state.goal_cost_input__indian_display = "0"
     st.session_state.goal_form_error = ""
+
+
+def on_goals_data_editor_change() -> None:
+    changes = st.session_state.get("goals_data_editor", {})
+    if not isinstance(changes, dict):
+        return
+    edited_rows = changes.get("edited_rows", {})
+    added_rows = changes.get("added_rows", [])
+    deleted_rows = changes.get("deleted_rows", [])
+
+    if not (edited_rows or added_rows or deleted_rows):
+        return
+
+    for row_idx_str, col_updates in edited_rows.items():
+        try:
+            row_idx = int(row_idx_str)
+        except (ValueError, TypeError):
+            continue
+        if 0 <= row_idx < len(st.session_state.goals):
+            g = st.session_state.goals[row_idx]
+            if "Goal Name" in col_updates:
+                val = str(col_updates["Goal Name"]).strip()
+                if val:
+                    g["name"] = val
+            if "Category" in col_updates:
+                val = str(col_updates["Category"]).strip()
+                if val:
+                    g["category"] = val
+            if "Beneficiary" in col_updates:
+                g["beneficiary"] = str(col_updates["Beneficiary"]).strip()
+            if "Cost Today (₹)" in col_updates:
+                try:
+                    g["cost"] = max(0, int(round(float(col_updates["Cost Today (₹)"]))))
+                except (ValueError, TypeError):
+                    pass
+            if "Timeline (Yrs)" in col_updates:
+                try:
+                    g["years"] = max(0, min(100, int(round(float(col_updates["Timeline (Yrs)"])))))
+                except (ValueError, TypeError):
+                    pass
+            if "Inflation (%)" in col_updates:
+                try:
+                    g["inflation"] = float(col_updates["Inflation (%)"]) / 100.0
+                except (ValueError, TypeError):
+                    pass
+            if "Return (%)" in col_updates:
+                try:
+                    g["return"] = float(col_updates["Return (%)"]) / 100.0
+                except (ValueError, TypeError):
+                    pass
+
+    for new_row in added_rows:
+        name = str(new_row.get("Goal Name", "")).strip()
+        if not name:
+            continue
+        try:
+            cost = max(0, int(round(float(new_row.get("Cost Today (₹)", 0)))))
+        except (ValueError, TypeError):
+            cost = 0
+        try:
+            years = max(0, min(100, int(round(float(new_row.get("Timeline (Yrs)", 1))))))
+        except (ValueError, TypeError):
+            years = 1
+        try:
+            inflation = float(new_row.get("Inflation (%)", 6.0)) / 100.0
+        except (ValueError, TypeError):
+            inflation = 0.06
+        try:
+            ret = float(new_row.get("Return (%)", 6.0)) / 100.0
+        except (ValueError, TypeError):
+            ret = 0.06
+        cat = str(new_row.get("Category", "Other")).strip() or "Other"
+        beneficiary = str(new_row.get("Beneficiary", "")).strip()
+        st.session_state.goals.append({
+            "name": name,
+            "category": cat,
+            "beneficiary": beneficiary,
+            "cost": cost,
+            "years": years,
+            "inflation": inflation,
+            "return": ret,
+        })
+
+    if deleted_rows:
+        del_indices = set(int(i) for i in deleted_rows)
+        st.session_state.goals = [
+            g for idx, g in enumerate(st.session_state.goals) if idx not in del_indices
+        ]
 
 
 def inflation_input(container: Any = st) -> float:
@@ -546,7 +655,7 @@ st.markdown(
       }
       [data-testid="stChatMessage"] { padding: .4rem .2rem; }
 
-      /* Floating Docked Widget at Bottom-Right (Exact Ask ILA Layout) */
+      /* Floating Docked Widget at Bottom-Right (AI Planner Layout) */
       div[data-testid="stVerticalBlock"]:has(> div#floating-assistant-anchor) {
         position: fixed !important;
         bottom: 0px !important;
@@ -573,8 +682,8 @@ st.markdown(
         }
       }
 
-      /* Ask ILA Style Blue Header Banner */
-      .ask-ila-header {
+      /* AI Planner Style Blue Header Banner */
+      .ai-planner-header {
         background: #0072ce !important;
         color: #ffffff !important;
         padding: 8px 14px !important;
@@ -583,7 +692,7 @@ st.markdown(
         justify-content: space-between !important;
         font-family: inherit !important;
       }
-      .ask-ila-title {
+      .ai-planner-title {
         font-size: 1.05rem !important;
         font-weight: 800 !important;
         letter-spacing: 0.05em !important;
@@ -592,7 +701,7 @@ st.markdown(
         align-items: center !important;
         gap: 6px !important;
       }
-      .ask-ila-actions button {
+      .ai-planner-actions button {
         background: transparent !important;
         border: none !important;
         color: #ffffff !important;
@@ -602,11 +711,11 @@ st.markdown(
         line-height: 1 !important;
         cursor: pointer !important;
       }
-      .ask-ila-actions button:hover {
+      .ai-planner-actions button:hover {
         opacity: 0.8 !important;
       }
 
-      /* Quick suggestion chips (Ask ILA pills) */
+      /* Quick suggestion chips (AI Planner pills) */
       .quick-chips-row {
         display: flex !important;
         flex-wrap: wrap !important;
@@ -661,7 +770,7 @@ def set_overall_assistant() -> None:
 
 
 if "assistant_open" not in st.session_state:
-    st.session_state.assistant_open = True  # Always present at bottom right like Ask ILA
+    st.session_state.assistant_open = True  # Always present at bottom right (AI Planner)
 if "assistant_mode" not in st.session_state:
     st.session_state.assistant_mode = "Section"
 if "assistant_minimized" not in st.session_state:
@@ -850,6 +959,804 @@ with main_col:
             projection_fig.update_yaxes(tickmode="array", tickvals=ticks, ticktext=tick_labels, rangemode="tozero")
             st.plotly_chart(projection_fig, use_container_width=True)
    
+    elif page == "Notes":
+        # ── Notes page ─────────────────────────────────────────────────────
+        NOTE_COLORS = {
+            "White": "#ffffff",
+            "Yellow": "#fef9c3",
+            "Green": "#dcfce7",
+            "Blue": "#dbeafe",
+            "Pink": "#fce7f3",
+            "Purple": "#ede9fe",
+            "Orange": "#ffedd5",
+        }
+        COLOR_HEX_TO_NAME = {v: k for k, v in NOTE_COLORS.items()}
+
+        st.markdown(
+            """
+            <style>
+            /* ── Note card grid ── */
+            .note-card {
+                border-radius: 12px;
+                padding: 14px 16px 10px;
+                margin-bottom: 2px;
+                border: 1px solid rgba(0,0,0,0.08);
+                cursor: pointer;
+                transition: box-shadow 120ms;
+                position: relative;
+            }
+            .note-card:hover { box-shadow: 0 2px 10px rgba(0,0,0,0.13); }
+            .note-card-title {
+                font-weight: 700;
+                font-size: 0.95rem;
+                margin-bottom: 4px;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .note-card-preview {
+                font-size: 0.80rem;
+                opacity: 0.72;
+                display: -webkit-box;
+                -webkit-line-clamp: 3;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+                line-height: 1.4;
+                white-space: pre-wrap;
+            }
+            .note-meta {
+                font-size: 0.72rem;
+                opacity: 0.5;
+                margin-top: 6px;
+            }
+            .note-pin-badge {
+                position: absolute;
+                top: 10px; right: 12px;
+                font-size: 0.75rem;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        # ── Load notes from DB once per page visit ──
+        if "notes_list" not in st.session_state:
+            try:
+                st.session_state.notes_list = load_notes()
+            except sqlite3.Error as exc:
+                st.session_state.notes_list = []
+                st.error(f"Could not load notes: {exc}")
+
+        notes: list[dict] = st.session_state.notes_list
+
+        # ── Track which note is being edited (None = new note form) ──
+        if "active_note_id" not in st.session_state:
+            st.session_state.active_note_id = None  # None = new, int = editing existing
+
+        # ── Layout: 65% editor | 35% list ──
+        editor_col, list_col = st.columns([1.9, 1])
+
+        # ─── RIGHT: Notes list ─────────────────────────────────────────────
+        with list_col:
+            st.markdown("#### 📋 Saved Notes")
+            if not notes:
+                st.caption("No notes yet. Write your first one →")
+            else:
+                for note in notes:
+                    pin_badge = "📌 " if note["pinned"] else ""
+                    # strip markdown to plain preview
+                    plain_preview = note["content"].replace("#", "").replace("*", "").replace("-", "").replace("`", "").strip()
+                    bg = note.get("color", "#ffffff")
+                    card_html = (
+                        f'<div class="note-card" style="background:{bg}">'
+                        f'<span class="note-pin-badge">{pin_badge}</span>'
+                        f'<div class="note-card-title">{note["title"] or "(untitled)"}</div>'
+                        f'<div class="note-card-preview">{plain_preview[:180]}</div>'
+                        f'<div class="note-meta">{note["updated_at"][:16]}</div>'
+                        f'</div>'
+                    )
+                    st.markdown(card_html, unsafe_allow_html=True)
+                    if st.button(
+                        f"Open — {(note['title'] or '(untitled)')[:30]}",
+                        key=f"open_note_{note['id']}",
+                        use_container_width=True,
+                    ):
+                        st.session_state.active_note_id = note["id"]
+                        st.rerun()
+                    st.markdown("<div style='height:4px'></div>", unsafe_allow_html=True)
+
+            st.markdown("---")
+            if st.button("✏️ New Note", type="primary", use_container_width=True):
+                st.session_state.active_note_id = None
+                st.rerun()
+
+        # ─── LEFT: Editor ──────────────────────────────────────────────────
+        with editor_col:
+            # Resolve the note being edited
+            editing_note: dict | None = None
+            if st.session_state.active_note_id is not None:
+                editing_note = next(
+                    (n for n in notes if n["id"] == st.session_state.active_note_id), None
+                )
+
+            is_new = editing_note is None
+            heading_text = "✏️ New Note" if is_new else "📝 Edit Note"
+            st.markdown(f"#### {heading_text}")
+
+            # ── Formatting toolbar hint ──
+            with st.expander("💡 Formatting cheatsheet", expanded=False):
+                st.markdown(
+                    """
+| Syntax | Result |
+|---|---|
+| `# Heading 1` | Big heading |
+| `## Heading 2` | Sub-heading |
+| `### Heading 3` | Small heading |
+| `- item` or `* item` | Bullet list |
+| `1. item` | Numbered list |
+| `**bold**` | **Bold** |
+| `_italic_` | _Italic_ |
+| `` `code` `` | `code` |
+| `> text` | Block-quote callout |
+| `---` | Horizontal divider |
+                    """
+                )
+
+            # Title
+            default_title = "" if is_new else (editing_note.get("title") or "")
+            note_title = st.text_input(
+                "Title",
+                value=default_title,
+                placeholder="Note title (e.g. FIRE Priority Checklist)",
+                key=f"note_title_{'new' if is_new else editing_note['id']}",
+            )
+
+            # Colour picker
+            current_color_hex = "#ffffff" if is_new else editing_note.get("color", "#ffffff")
+            current_color_name = COLOR_HEX_TO_NAME.get(current_color_hex, "White")
+            color_col, pin_col = st.columns([2, 1])
+            chosen_color_name = color_col.selectbox(
+                "Note colour",
+                list(NOTE_COLORS.keys()),
+                index=list(NOTE_COLORS.keys()).index(current_color_name),
+                key=f"note_color_{'new' if is_new else editing_note['id']}",
+            )
+            chosen_color_hex = NOTE_COLORS[chosen_color_name]
+
+            is_pinned_default = False if is_new else editing_note.get("pinned", False)
+            is_pinned = pin_col.checkbox(
+                "📌 Pin to top",
+                value=is_pinned_default,
+                key=f"note_pin_{'new' if is_new else editing_note['id']}",
+            )
+
+            # Main text area
+            default_content = "" if is_new else (editing_note.get("content") or "")
+            # Starter template for brand-new note
+            starter = (
+                "## 🎯 Financial Planning Priorities\n\n"
+                "### Top goals\n"
+                "1. \n"
+                "2. \n\n"
+                "### Notes\n"
+                "- \n"
+            )
+            note_content = st.text_area(
+                "Content (Markdown supported)",
+                value=default_content if not is_new else starter,
+                height=380,
+                placeholder="Start writing... supports # headings, - bullets, 1. numbered lists",
+                key=f"note_content_{'new' if is_new else editing_note['id']}",
+                help="Markdown is rendered in the preview below.",
+            )
+
+            # Live preview
+            if note_content.strip():
+                with st.expander("👁️ Preview", expanded=True):
+                    st.markdown(note_content)
+
+            # Action buttons
+            btn1, btn2, btn3 = st.columns([1, 1, 1])
+            save_clicked = btn1.button(
+                "💾 Save" if is_new else "💾 Update",
+                type="primary",
+                use_container_width=True,
+                key="note_save_btn",
+            )
+            cancel_clicked = btn2.button(
+                "✕ Cancel",
+                use_container_width=True,
+                key="note_cancel_btn",
+            )
+            delete_clicked = (not is_new) and btn3.button(
+                "🗑️ Delete",
+                use_container_width=True,
+                key="note_delete_btn",
+            )
+
+            if save_clicked:
+                try:
+                    if is_new:
+                        create_note(note_title, note_content, chosen_color_hex, is_pinned)
+                        st.success("Note saved!")
+                    else:
+                        update_note(editing_note["id"], note_title, note_content, chosen_color_hex, is_pinned)
+                        st.success("Note updated!")
+                    # Reload list from DB
+                    st.session_state.notes_list = load_notes()
+                    if is_new:
+                        st.session_state.active_note_id = None
+                    st.rerun()
+                except sqlite3.Error as exc:
+                    st.error(f"Could not save note: {exc}")
+
+            if cancel_clicked:
+                st.session_state.active_note_id = None
+                st.rerun()
+
+            if delete_clicked:
+                try:
+                    delete_note(editing_note["id"])
+                    st.session_state.notes_list = load_notes()
+                    st.session_state.active_note_id = None
+                    st.success("Note deleted.")
+                    st.rerun()
+                except sqlite3.Error as exc:
+                    st.error(f"Could not delete note: {exc}")
+
+    elif page == "Life Phases":
+        st.subheader("🧬 Dynamic Life-Phase Expense Planner")
+        st.caption(
+            "Expenses change dramatically across life stages — kids' private education (16–20 yrs in South India), "
+            "medical escalation after 50, home loan payoff, and parents' care. "
+            "Check only the phases that apply to you; parameters appear dynamically without clutter."
+        )
+
+        lp_cfg = dict(default_life_phase_config())
+        lp_cfg.update(st.session_state.life_phase_config or {})
+
+        base_items, base_annual = selected_expense_model()
+        c_age = int(st.session_state.current_age)
+        r_age = int(st.session_state.retirement_age)
+        ret_years = int(st.session_state.retirement_years)
+        gen_inf = float(st.session_state.general_inflation_pct) / 100.0
+        life_pct = float(st.session_state.retirement_lifestyle_pct)
+        net_pre = return_after_fee_drag(float(st.session_state.pre_retirement_return_pct) / 100.0, float(st.session_state.annual_fee_drag_pct))
+        net_post = return_after_fee_drag(float(st.session_state.post_retirement_return_pct) / 100.0, float(st.session_state.annual_fee_drag_pct))
+        inv_now = float(st.session_state.current_portfolio)
+        sip_now = float(st.session_state.monthly_sip)
+        lump_now = float(st.session_state.annual_lump_sum)
+        step_up_now = float(st.session_state.annual_step_up_pct) / 100.0
+        ltcg_ex = float(st.session_state.annual_ltcg_exemption)
+        ltcg_rate = float(st.session_state.ltcg_tax_rate_pct) / 100.0
+
+        tab_cfg, tab_impact = st.tabs(["☑️ Configure Life Phases", "📊 Expense Mountain & Corpus Impact"])
+
+        with tab_cfg:
+            # 1. Children & Education
+            with st.container(border=True):
+                lp_cfg["enable_children"] = st.checkbox(
+                    "👨‍👩‍👧‍👦 Children & Education (South India Private / Custom)",
+                    value=bool(lp_cfg.get("enable_children", False)),
+                    help="Models daycare, private schooling, JEE/NEET coaching, and college UG (typically 16–20+ years per child).",
+                )
+                if lp_cfg["enable_children"]:
+                    c_col1, c_col2 = st.columns([1, 3])
+                    num_kids = int(
+                        c_col1.number_input(
+                            "Number of children",
+                            min_value=1,
+                            max_value=4,
+                            step=1,
+                            value=int(lp_cfg.get("num_children", 1)),
+                            key="lp_num_children",
+                        )
+                    )
+                    lp_cfg["num_children"] = num_kids
+                    c_col2.caption(
+                        "💡 Tip: Enter a negative age (e.g., `-2`) if you are planning to have a child in 2 years."
+                    )
+                    children_list = list(lp_cfg.get("children", []))
+                    while len(children_list) < num_kids:
+                        children_list.append({
+                            "name": f"Child {len(children_list) + 1}",
+                            "age": 1,
+                            "school_type": "Private (South India)",
+                            "college_stream": "Engineering / Tech (Private)",
+                            "edu_inflation_pct": 10.0,
+                        })
+                    school_opts = list(SCHOOL_TYPE_COSTS.keys())
+                    college_opts = list(COLLEGE_STREAM_MONTHLY_COSTS.keys())
+                    updated_children = []
+                    for idx in range(num_kids):
+                        ch = dict(children_list[idx])
+                        k1, k2, k3, k4, k5 = st.columns([1.2, 0.9, 1.5, 1.6, 1.0])
+                        ch["name"] = k1.text_input(
+                            "Name",
+                            value=str(ch.get("name", f"Child {idx + 1}")),
+                            key=f"lp_child_name_{idx}",
+                        )
+                        ch["age"] = int(
+                            k2.number_input(
+                                "Age now",
+                                min_value=-5,
+                                max_value=25,
+                                step=1,
+                                value=int(ch.get("age", 3)),
+                                key=f"lp_child_age_{idx}",
+                            )
+                        )
+                        s_idx = school_opts.index(ch.get("school_type")) if ch.get("school_type") in school_opts else 0
+                        ch["school_type"] = k3.selectbox(
+                            "Schooling",
+                            school_opts,
+                            index=s_idx,
+                            key=f"lp_child_school_{idx}",
+                        )
+                        c_idx = college_opts.index(ch.get("college_stream")) if ch.get("college_stream") in college_opts else 0
+                        ch["college_stream"] = k4.selectbox(
+                            "College stream",
+                            college_opts,
+                            index=c_idx,
+                            key=f"lp_child_college_{idx}",
+                        )
+                        ch["edu_inflation_pct"] = float(
+                            k5.number_input(
+                                "Edu inflation %",
+                                min_value=0.0,
+                                max_value=25.0,
+                                step=0.5,
+                                value=float(ch.get("edu_inflation_pct", 10.0)),
+                                key=f"lp_child_inf_{idx}",
+                            )
+                        )
+                        updated_children.append(ch)
+                    lp_cfg["children"] = updated_children
+
+            # 2. Age-Based Medical Escalation (50+ / 60+ / 70+)
+            with st.container(border=True):
+                lp_cfg["enable_medical"] = st.checkbox(
+                    "🏥 Age-Based Medical Escalation (Age 50+ / 60+ / 70+)",
+                    value=bool(lp_cfg.get("enable_medical", False)),
+                    help="Adds incremental monthly health insurance, diagnostics, and out-of-pocket medical costs as the couple crosses 50, 60, and 70.",
+                )
+                if lp_cfg["enable_medical"]:
+                    m1, m2, m3, m4 = st.columns(4)
+                    lp_cfg["med_50_60_monthly"] = rupee_input(
+                        "Age 50–60 add-on (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("med_50_60_monthly", 8000)),
+                        key="lp_med_50_60",
+                        container=m1,
+                    )
+                    lp_cfg["med_60_70_monthly"] = rupee_input(
+                        "Age 60–70 add-on (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("med_60_70_monthly", 15000)),
+                        key="lp_med_60_70",
+                        container=m2,
+                    )
+                    lp_cfg["med_70_plus_monthly"] = rupee_input(
+                        "Age 70+ add-on (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("med_70_plus_monthly", 30000)),
+                        key="lp_med_70_plus",
+                        container=m3,
+                    )
+                    lp_cfg["med_inflation_pct"] = float(
+                        m4.number_input(
+                            "Medical inflation (%)",
+                            min_value=0.0,
+                            max_value=25.0,
+                            step=0.5,
+                            value=float(lp_cfg.get("med_inflation_pct", 11.0)),
+                            key="lp_med_inf",
+                        )
+                    )
+
+            # 3. Parents / In-Laws Care
+            with st.container(border=True):
+                lp_cfg["enable_parents"] = st.checkbox(
+                    "👵 Parents / In-Laws Financial & Medical Support",
+                    value=bool(lp_cfg.get("enable_parents", False)),
+                    help="Model monthly support, nursing, or medical expenses for aging parents over a specific parent-age window.",
+                )
+                if lp_cfg["enable_parents"]:
+                    p1, p2, p3, p4 = st.columns(4)
+                    lp_cfg["parents_monthly"] = rupee_input(
+                        "Monthly support (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("parents_monthly", 15000)),
+                        key="lp_parents_monthly",
+                        container=p1,
+                    )
+                    lp_cfg["parents_start_age"] = int(
+                        p2.number_input(
+                            "Starts at your age",
+                            min_value=18,
+                            max_value=90,
+                            step=1,
+                            value=int(lp_cfg.get("parents_start_age", max(c_age, 42))),
+                            key="lp_parents_start",
+                        )
+                    )
+                    lp_cfg["parents_end_age"] = int(
+                        p3.number_input(
+                            "Ends at your age",
+                            min_value=19,
+                            max_value=100,
+                            step=1,
+                            value=int(lp_cfg.get("parents_end_age", 65)),
+                            key="lp_parents_end",
+                        )
+                    )
+                    lp_cfg["parents_inflation_pct"] = float(
+                        p4.number_input(
+                            "Inflation (%)",
+                            min_value=0.0,
+                            max_value=25.0,
+                            step=0.5,
+                            value=float(lp_cfg.get("parents_inflation_pct", 8.0)),
+                            key="lp_parents_inf",
+                        )
+                    )
+
+            # 4. Home Loan EMI Freed / Housing Transition
+            with st.container(border=True):
+                lp_cfg["enable_loan_transition"] = st.checkbox(
+                    "🏠 Home Loan EMI Ends (Expense Drop)",
+                    value=bool(lp_cfg.get("enable_loan_transition", False)),
+                    help="If your current expenses include a fixed home loan EMI, subtract it automatically once the loan is paid off.",
+                )
+                if lp_cfg["enable_loan_transition"]:
+                    l1, l2 = st.columns(2)
+                    lp_cfg["loan_emi_monthly"] = rupee_input(
+                        "EMI freed after payoff (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("loan_emi_monthly", 35000)),
+                        key="lp_loan_emi",
+                        container=l1,
+                    )
+                    lp_cfg["loan_end_age"] = int(
+                        l2.number_input(
+                            "Your age when loan ends",
+                            min_value=18,
+                            max_value=90,
+                            step=1,
+                            value=int(lp_cfg.get("loan_end_age", 48)),
+                            key="lp_loan_end_age",
+                        )
+                    )
+
+            # 5. Major One-Time Milestones
+            with st.container(border=True):
+                lp_cfg["enable_milestones"] = st.checkbox(
+                    "💍 Major One-Time Milestones (Child Wedding / Abroad PG)",
+                    value=bool(lp_cfg.get("enable_milestones", False)),
+                    help="Model large lump-sum family events in today's rupees at a future age.",
+                )
+                if lp_cfg["enable_milestones"]:
+                    ms1, ms2, ms3, ms4, ms5 = st.columns([1.3, 0.9, 1.3, 0.9, 0.9])
+                    lp_cfg["child_wedding_cost"] = rupee_input(
+                        "Wedding cost today (₹)",
+                        min_value=0,
+                        value=int(lp_cfg.get("child_wedding_cost", 2000000)),
+                        key="lp_wedding_cost",
+                        container=ms1,
+                    )
+                    lp_cfg["child_wedding_parent_age"] = int(
+                        ms2.number_input(
+                            "At your age",
+                            min_value=18,
+                            max_value=100,
+                            step=1,
+                            value=int(lp_cfg.get("child_wedding_parent_age", 58)),
+                            key="lp_wedding_age",
+                        )
+                    )
+                    lp_cfg["abroad_pg_cost"] = rupee_input(
+                        "Abroad PG cost today (₹)",
+                        min_value=0,
+                        value=int(lp_cfg.get("abroad_pg_cost", 0)),
+                        key="lp_pg_cost",
+                        container=ms3,
+                    )
+                    lp_cfg["abroad_pg_parent_age"] = int(
+                        ms4.number_input(
+                            "PG at your age",
+                            min_value=18,
+                            max_value=100,
+                            step=1,
+                            value=int(lp_cfg.get("abroad_pg_parent_age", 55)),
+                            key="lp_pg_age",
+                        )
+                    )
+                    lp_cfg["milestone_inflation_pct"] = float(
+                        ms5.number_input(
+                            "Inflation (%)",
+                            min_value=0.0,
+                            max_value=25.0,
+                            step=0.5,
+                            value=float(lp_cfg.get("milestone_inflation_pct", 8.0)),
+                            key="lp_milestone_inf",
+                        )
+                    )
+
+            # 6. Retirement Lifestyle & Travel Adjustments
+            with st.container(border=True):
+                lp_cfg["enable_lifestyle_adjustments"] = st.checkbox(
+                    "✈️ Retirement Lifestyle Drop & Early-Retirement Travel",
+                    value=bool(lp_cfg.get("enable_lifestyle_adjustments", False)),
+                    help="Model work-related cost savings (commute/wardrobe) after retirement and an active travel budget in early retirement.",
+                )
+                if lp_cfg["enable_lifestyle_adjustments"]:
+                    ls1, ls2, ls3, ls4 = st.columns(4)
+                    lp_cfg["post_retire_work_drop_monthly"] = rupee_input(
+                        "Work-cost drop (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("post_retire_work_drop_monthly", 10000)),
+                        key="lp_work_drop",
+                        container=ls1,
+                    )
+                    lp_cfg["early_retire_travel_monthly"] = rupee_input(
+                        "Travel boost (₹/mo)",
+                        min_value=0,
+                        value=int(lp_cfg.get("early_retire_travel_monthly", 15000)),
+                        key="lp_travel_boost",
+                        container=ls2,
+                    )
+                    lp_cfg["travel_end_age"] = int(
+                        ls3.number_input(
+                            "Travel until age",
+                            min_value=r_age,
+                            max_value=100,
+                            step=1,
+                            value=max(r_age, int(lp_cfg.get("travel_end_age", 65))),
+                            key="lp_travel_end_age",
+                        )
+                    )
+                    lp_cfg["lifestyle_inflation_pct"] = float(
+                        ls4.number_input(
+                            "Inflation (%)",
+                            min_value=0.0,
+                            max_value=25.0,
+                            step=0.5,
+                            value=float(lp_cfg.get("lifestyle_inflation_pct", 6.0)),
+                            key="lp_lifestyle_inf",
+                        )
+                    )
+
+            st.session_state.life_phase_config = lp_cfg
+            generated_phases = build_life_phases_from_config(lp_cfg, c_age, r_age)
+
+            btn_col1, btn_col2, btn_col3 = st.columns([1.2, 1.2, 2])
+            if btn_col1.button("💾 Save Life Phases", type="primary", use_container_width=True):
+                try:
+                    save_life_phase_config(lp_cfg)
+                    st.success("Life-phase settings saved to local SQLite.")
+                except (OSError, sqlite3.Error) as exc:
+                    st.error(f"Could not save life phases: {exc}")
+            if btn_col2.button("🔄 Reset Checkboxes", use_container_width=True):
+                st.session_state.life_phase_config = default_life_phase_config()
+                st.rerun()
+            if btn_col3.button("📈 Apply & Go to Investments & Retirement", use_container_width=True):
+                st.session_state.use_phase_aware_corpus = True
+                select_page("Investments & Retirement")
+                st.rerun()
+
+            if generated_phases:
+                with st.expander(f"🔍 Preview {len(generated_phases)} Generated Phase Segments", expanded=False):
+                    st.dataframe(
+                        [
+                            {
+                                "Phase": p.name,
+                                "Group": p.category_group,
+                                "Your Age Range": f"{p.start_age} → {p.end_age}",
+                                "Monthly Impact (Today's ₹)": fmt_inr(p.monthly_amount),
+                                "Inflation": f"{p.annual_inflation:.1%}",
+                            }
+                            for p in generated_phases
+                        ],
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+            else:
+                st.info("No life phases selected yet. Tick any checkbox above to model dynamic expense phases.")
+
+        with tab_impact:
+            generated_phases = build_life_phases_from_config(lp_cfg, c_age, r_age)
+            if base_annual <= 0 and not generated_phases:
+                st.warning("Add base expenses in Spending (or Manual monthly expenses in Investments & Retirement) and enable at least one life phase to see the corpus impact.")
+            else:
+                end_horizon_age = r_age + ret_years
+                ages_full = list(range(c_age, end_horizon_age + 1))
+                breakdowns = [
+                    phased_expense_breakdown_at_age(
+                        base_expenses=base_items,
+                        phases=generated_phases,
+                        current_age=c_age,
+                        target_age=age,
+                        general_inflation=gen_inf,
+                        lifestyle_pct=life_pct,
+                    )
+                    for age in ages_full
+                ]
+                total_phased_by_age = [max(0.0, sum(bd.values())) for bd in breakdowns]
+                peak_idx = max(range(len(ages_full)), key=lambda i: total_phased_by_age[i])
+                peak_age = ages_full[peak_idx]
+                peak_annual = total_phased_by_age[peak_idx]
+
+                # Compare flat corpus vs phase-aware corpus at target retirement_age
+                years_to_ret = max(0, r_age - c_age)
+                port_at_ret = project_portfolio(inv_now, sip_now, years_to_ret, net_pre, step_up_now, lump_now)
+                prin_at_ret = invested_principal_at_year(inv_now, sip_now, years_to_ret, step_up_now, lump_now)
+                basis_frac_ret = cost_basis_fraction(prin_at_ret, port_at_ret)
+
+                flat_streams = monthly_swp_streams(base_items, years_to_ret, gen_inf, life_pct)
+                flat_corpus = required_monthly_swp_corpus(
+                    flat_streams,
+                    net_post,
+                    ret_years * 12,
+                    annual_ltcg_exemption=ltcg_ex,
+                    ltcg_tax_rate=ltcg_rate,
+                    starting_cost_basis_fraction=basis_frac_ret,
+                )
+                phased_corpus = phased_required_swp_corpus(
+                    base_expenses=base_items,
+                    phases=generated_phases,
+                    current_age=c_age,
+                    retirement_age=r_age,
+                    annual_return=net_post,
+                    general_inflation=gen_inf,
+                    retirement_years=ret_years,
+                    lifestyle_pct=life_pct,
+                    annual_ltcg_exemption=ltcg_ex,
+                    ltcg_tax_rate=ltcg_rate,
+                    starting_cost_basis_fraction=basis_frac_ret,
+                )
+                corpus_diff = phased_corpus - flat_corpus
+
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric(f"Peak annual expense (Age {peak_age})", fmt_inr(peak_annual), delta=f"{fmt_inr(peak_annual / 12)}/mo", delta_color="off")
+                k2.metric(f"Flat-expense corpus (Age {r_age})", fmt_inr(flat_corpus))
+                k3.metric(
+                    f"Phase-aware corpus (Age {r_age})",
+                    fmt_inr(phased_corpus),
+                    delta=f"{'+' if corpus_diff >= 0 else ''}{fmt_inr(corpus_diff)} vs flat",
+                    delta_color="inverse",
+                )
+                k4.metric("Projected portfolio", fmt_inr(port_at_ret), delta=fmt_inr(port_at_ret - phased_corpus), delta_color="normal")
+
+                if corpus_diff > 0:
+                    st.warning(
+                        f"⚠️ A flat-expense calculation underestimates your required corpus at age {r_age} by **{fmt_inr(corpus_diff)}** "
+                        f"due to active life phases."
+                    )
+                elif corpus_diff < 0:
+                    st.success(
+                        f"✅ Accounting for phases (such as loan payoff or kids completing education) reduces your required corpus at age {r_age} by **{fmt_inr(-corpus_diff)}**."
+                    )
+
+                # Stacked bar chart of annual expenses by category group
+                group_order = [
+                    "Base Couple",
+                    "Children & Education",
+                    "Parents Care",
+                    "One-Time Milestones",
+                    "Medical (50+)",
+                    "Lifestyle Adjustments",
+                    "Loan / EMI Freed",
+                ]
+                group_colors = {
+                    "Base Couple": "#2483b4",
+                    "Children & Education": "#d94f70",
+                    "Parents Care": "#df8a19",
+                    "One-Time Milestones": "#7656c9",
+                    "Medical (50+)": "#ca5c2c",
+                    "Lifestyle Adjustments": "#168f78",
+                    "Loan / EMI Freed": "#5e8e3e",
+                }
+                present_groups = [g for g in group_order if any(abs(bd.get(g, 0.0)) > 0 for bd in breakdowns)]
+                stack_fig = go.Figure()
+                for grp in present_groups:
+                    vals = [bd.get(grp, 0.0) for bd in breakdowns]
+                    stack_fig.add_trace(
+                        go.Bar(
+                            x=ages_full,
+                            y=vals,
+                            name=grp,
+                            marker_color=group_colors.get(grp, "#64748b"),
+                            hovertext=[fmt_inr(v) for v in vals],
+                            hovertemplate=f"{grp}<br>Age %{{x}}<br>%{{hovertext}}<extra></extra>",
+                        )
+                    )
+                stack_ticks, stack_labels = chart_ticks(max(total_phased_by_age + [1.0]))
+                stack_fig.update_layout(
+                    barmode="relative",
+                    title="Annual Expense Mountain Across Life Phases (Nominal INR)",
+                    xaxis_title="Your Age",
+                    yaxis_title="Annual Spending (INR)",
+                    template="plotly_white",
+                    hovermode="x unified",
+                    legend={"orientation": "h", "y": 1.14},
+                    margin={"t": 85, "b": 40},
+                )
+                stack_fig.update_yaxes(tickmode="array", tickvals=stack_ticks, ticktext=stack_labels)
+                st.plotly_chart(stack_fig, use_container_width=True)
+
+                # Compare Flat vs Phase-Aware FIRE Age Trajectory
+                max_chk = int(max(r_age, c_age + 30))
+                base_tuples = [(e.annual_amount() / 12, gen_inf if e.annual_inflation is None else e.annual_inflation) for e in base_items]
+                flat_fire_age, flat_rows = earliest_fire_age_trajectory(
+                    current_age=c_age,
+                    max_retirement_age=max_chk,
+                    current_portfolio=inv_now,
+                    monthly_sip=sip_now,
+                    annual_lump_sum=lump_now,
+                    annual_step_up=step_up_now,
+                    pre_return=net_pre,
+                    post_return=net_post,
+                    expense_streams_now=base_tuples,
+                    lifestyle_pct=life_pct,
+                    retirement_years=ret_years,
+                    annual_ltcg_exemption=ltcg_ex,
+                    ltcg_tax_rate=ltcg_rate,
+                )
+                phased_fire_age, phased_rows = phased_earliest_fire_age_trajectory(
+                    current_age=c_age,
+                    max_retirement_age=max_chk,
+                    current_portfolio=inv_now,
+                    monthly_sip=sip_now,
+                    annual_lump_sum=lump_now,
+                    annual_step_up=step_up_now,
+                    pre_return=net_pre,
+                    post_return=net_post,
+                    base_expenses=base_items,
+                    phases=generated_phases,
+                    general_inflation=gen_inf,
+                    lifestyle_pct=life_pct,
+                    retirement_years=ret_years,
+                    annual_ltcg_exemption=ltcg_ex,
+                    ltcg_tax_rate=ltcg_rate,
+                )
+                if phased_rows:
+                    comp_ages = [row.age for row in phased_rows]
+                    comp_port = [row.projected_portfolio for row in phased_rows]
+                    comp_phased = [row.corpus_needed for row in phased_rows]
+                    comp_flat = [row.corpus_needed for row in flat_rows]
+                    comp_fig = go.Figure()
+                    comp_fig.add_trace(go.Scatter(
+                        x=comp_ages, y=comp_port, name="Projected Portfolio", mode="lines+markers",
+                        line={"color": "#0f9d76", "width": 3},
+                        hovertext=[fmt_inr(v) for v in comp_port], hovertemplate="Age %{x}<br>Portfolio %{hovertext}<extra></extra>",
+                    ))
+                    comp_fig.add_trace(go.Scatter(
+                        x=comp_ages, y=comp_phased, name="Phase-Aware Corpus Needed", mode="lines+markers",
+                        line={"color": "#d94f70", "width": 3},
+                        hovertext=[fmt_inr(v) for v in comp_phased], hovertemplate="Age %{x}<br>Phase Corpus %{hovertext}<extra></extra>",
+                    ))
+                    comp_fig.add_trace(go.Scatter(
+                        x=comp_ages, y=comp_flat, name="Flat-Expense Corpus Needed", mode="lines",
+                        line={"color": "#64748b", "width": 2, "dash": "dash"},
+                        hovertext=[fmt_inr(v) for v in comp_flat], hovertemplate="Age %{x}<br>Flat Corpus %{hovertext}<extra></extra>",
+                    ))
+                    c_ticks, c_labels = chart_ticks(max(comp_port + comp_phased + comp_flat + [1.0]))
+                    comp_fig.update_layout(
+                        title="Corpus Needed by Retirement Age: Phase-Aware vs Flat Expense",
+                        xaxis_title="Candidate Retirement Age",
+                        yaxis_title="INR",
+                        template="plotly_white",
+                        hovermode="x unified",
+                        legend={"orientation": "h", "y": 1.12},
+                        margin={"t": 75, "b": 40},
+                    )
+                    comp_fig.update_yaxes(tickmode="array", tickvals=c_ticks, ticktext=c_labels, rangemode="tozero")
+                    st.plotly_chart(comp_fig, use_container_width=True)
+
+                    f_txt = f"Age {flat_fire_age}" if flat_fire_age else f">{max_chk}"
+                    p_txt = f"Age {phased_fire_age}" if phased_fire_age else f">{max_chk}"
+                    st.info(f"🎯 **Earliest FIRE Age Comparison:** Flat-expense model = **{f_txt}** vs. Phase-aware model = **{p_txt}**.")
+
     elif page == "Investments & Retirement":
         st.subheader("Investments & Retirement")
         st.caption("Portfolio-level estimate. Set current spending and a retirement lifestyle below to compare your projected portfolio with the corpus needed to sustain it.")
@@ -892,9 +1799,24 @@ with main_col:
         ltcg_tax_rate_pct = tax_rate_col.number_input("Tax rate (%)", min_value=0.0, max_value=100.0, step=0.5, key="ltcg_tax_rate_pct", help="Applied only to realized withdrawal gains above the annual exemption. Default is the Section 112A listed-equity assumption; actual rates differ by asset and tax status.")
         ltcg_tax_rate = ltcg_tax_rate_pct / 100
         investable_now = current
-        scenario_col1, scenario_col2, _ = st.columns(3)
+        scenario_col1, scenario_col2, phase_col = st.columns(3)
         cagr_change = scenario_col1.number_input("CAGR change", min_value=0.0, max_value=20.0, step=0.5, key="cagr_change_pct", help="Changes the pre-retirement CAGR in the comparison scenarios.") / 100
         inflation_change = scenario_col2.number_input("Inflation change", min_value=0.0, max_value=20.0, step=0.5, key="inflation_change_pct") / 100
+        use_phases = phase_col.checkbox(
+            "🧬 Use Life-Phase Dynamic Expenses",
+            key="use_phase_aware_corpus",
+            help="Include children's education, medical escalation (50+), loan payoff, and other phases configured in the Life Phases tab.",
+        )
+        active_phases = (
+            build_life_phases_from_config(st.session_state.life_phase_config, int(current_age), int(retirement_age))
+            if use_phases
+            else []
+        )
+        if use_phases:
+            if active_phases:
+                st.info(f"🧬 Life-Phase Mode Active: **{len(active_phases)} dynamic phase segments** are factored into your corpus, SIP, FIRE age, and SWP projections.")
+            else:
+                st.warning("🧬 Life-Phase Mode is enabled, but no phases are checked yet. Open **Life Phases** in the sidebar to check applicable phases.")
         net_pre_return = return_after_fee_drag(pre_return, annual_fee_drag_pct)
         net_post_return = return_after_fee_drag(post_return, annual_fee_drag_pct)
         st.caption("LTCG estimate: each SWP withdrawal is split between principal and estimated gains using the portfolio cost-basis share. The exemption resets every modeled 12 months and applies only to realized gains; tax applies to gains above it. Current portfolio value is treated as invested principal because its original purchase cost is not entered. Defaults reflect the current Section 112A listed-equity exemption and rate; actual LTCG treatment varies by asset, holding period, and tax status.")
@@ -919,17 +1841,41 @@ with main_col:
         yearly_portfolios: list[float] = []
         yearly_principal_bases: list[float] = []
         for year in range(years + 1):
-            future_expense = projected_annual_expense(current_expense_items, year, inflation) * lifestyle_pct / 100
-            streams = monthly_swp_streams(current_expense_items, year, inflation, lifestyle_pct)
+            candidate_age = int(current_age) + year
             portfolio_value = project_portfolio(investable_now, sip, year, net_pre_return, step_up, lump_annual)
             principal_basis = invested_principal_at_year(current, sip, year, step_up, lump_annual)
             basis_fraction = cost_basis_fraction(principal_basis, portfolio_value)
-            required_corpus = required_monthly_swp_corpus(
-                streams, net_post_return, retirement_years * 12,
-                annual_ltcg_exemption=annual_ltcg_exemption,
-                ltcg_tax_rate=ltcg_tax_rate,
-                starting_cost_basis_fraction=basis_fraction,
-            )
+            if use_phases and active_phases:
+                future_expense = phased_annual_expense(
+                    base_expenses=current_expense_items,
+                    phases=active_phases,
+                    current_age=int(current_age),
+                    target_age=candidate_age,
+                    general_inflation=inflation,
+                    lifestyle_pct=lifestyle_pct,
+                )
+                required_corpus = phased_required_swp_corpus(
+                    base_expenses=current_expense_items,
+                    phases=active_phases,
+                    current_age=int(current_age),
+                    retirement_age=candidate_age,
+                    annual_return=net_post_return,
+                    general_inflation=inflation,
+                    retirement_years=int(retirement_years),
+                    lifestyle_pct=lifestyle_pct,
+                    annual_ltcg_exemption=annual_ltcg_exemption,
+                    ltcg_tax_rate=ltcg_tax_rate,
+                    starting_cost_basis_fraction=basis_fraction,
+                )
+            else:
+                future_expense = projected_annual_expense(current_expense_items, year, inflation) * lifestyle_pct / 100
+                streams = monthly_swp_streams(current_expense_items, year, inflation, lifestyle_pct)
+                required_corpus = required_monthly_swp_corpus(
+                    streams, net_post_return, retirement_years * 12,
+                    annual_ltcg_exemption=annual_ltcg_exemption,
+                    ltcg_tax_rate=ltcg_tax_rate,
+                    starting_cost_basis_fraction=basis_fraction,
+                )
             yearly_expenses.append(future_expense)
             yearly_corpora.append(required_corpus)
             yearly_portfolios.append(portfolio_value)
@@ -939,18 +1885,96 @@ with main_col:
         final_portfolio = yearly_portfolios[-1]
         coverage_pct = 100.0 if final_corpus == 0 else final_portfolio / final_corpus * 100
         surplus = final_portfolio - final_corpus
-        first_goal_year = next((year for year, balance, target in zip(range(years + 1), yearly_portfolios, yearly_corpora) if target == 0 or balance >= target), None)
         ready = final_corpus == 0 or final_portfolio >= final_corpus
+        estimated_sip = required_sip_for_corpus(
+            final_corpus, investable_now, years, net_pre_return, step_up, lump_annual
+        )
+        base_expense_tuples = [(e.annual_amount() / 12, inflation if e.annual_inflation is None else e.annual_inflation) for e in current_expense_items]
+        max_checked_age = int(max(retirement_age, current_age + 30))
+        if use_phases and active_phases:
+            fire_age_found, fire_age_rows = phased_earliest_fire_age_trajectory(
+                current_age=int(current_age),
+                max_retirement_age=max_checked_age,
+                current_portfolio=investable_now,
+                monthly_sip=sip,
+                annual_lump_sum=lump_annual,
+                annual_step_up=step_up,
+                pre_return=net_pre_return,
+                post_return=net_post_return,
+                base_expenses=current_expense_items,
+                phases=active_phases,
+                general_inflation=inflation,
+                lifestyle_pct=lifestyle_pct,
+                retirement_years=int(retirement_years),
+                annual_ltcg_exemption=annual_ltcg_exemption,
+                ltcg_tax_rate=ltcg_tax_rate,
+            )
+        else:
+            fire_age_found, fire_age_rows = earliest_fire_age_trajectory(
+                current_age=int(current_age),
+                max_retirement_age=max_checked_age,
+                current_portfolio=investable_now,
+                monthly_sip=sip,
+                annual_lump_sum=lump_annual,
+                annual_step_up=step_up,
+                pre_return=net_pre_return,
+                post_return=net_post_return,
+                expense_streams_now=base_expense_tuples,
+                lifestyle_pct=lifestyle_pct,
+                retirement_years=int(retirement_years),
+                annual_ltcg_exemption=annual_ltcg_exemption,
+                ltcg_tax_rate=ltcg_tax_rate,
+            )
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Current monthly expenses", fmt_inr(monthly_expense))
         m2.metric(f"Annual expenses at age {retirement_age}", fmt_inr(final_expense), delta=f"{(final_expense / (current_annual_expense * lifestyle_pct / 100) - 1):.1%} from current" if current_annual_expense else None, delta_color="inverse")
         m3.metric("Corpus needed", fmt_inr(final_corpus))
         m4.metric("Projected portfolio", fmt_inr(final_portfolio))
-        st.metric("Corpus coverage at target year", f"{coverage_pct:.1f}%", delta=fmt_inr(surplus), delta_color="normal")
+        cov_col, sip_col, age_col = st.columns(3)
+        cov_col.metric("Corpus coverage at target year", f"{coverage_pct:.1f}%", delta=fmt_inr(surplus), delta_color="normal")
+        sip_label = f"Est. monthly SIP needed (age {retirement_age})"
+        sip_help = (
+            f"Starting monthly SIP required to reach {fmt_inr(final_corpus)} by age {retirement_age}, "
+            f"given your current portfolio ({fmt_inr(investable_now)}), annual lump sum ({fmt_inr(lump_annual)}), "
+            f"{net_pre_return:.2%} net pre-retirement return, and {step_up:.1%} annual SIP step-up."
+        )
+        if estimated_sip is None:
+            sip_col.metric(sip_label, "N/A", delta="No accumulation years left", delta_color="off", help=sip_help)
+        elif estimated_sip == 0.0:
+            sip_col.metric(sip_label, fmt_inr(0), delta="Existing portfolio & lump sums cover corpus", delta_color="off", help=sip_help)
+        else:
+            sip_diff = estimated_sip - sip
+            if sip > 0:
+                if abs(sip_diff) < 1:
+                    sip_delta = "Matches current SIP"
+                elif sip_diff > 0:
+                    sip_delta = f"+{fmt_inr(sip_diff)} vs current SIP"
+                else:
+                    sip_delta = f"-{fmt_inr(-sip_diff)} vs current SIP"
+            else:
+                sip_delta = None
+            sip_col.metric(sip_label, fmt_inr(estimated_sip), delta=sip_delta, delta_color="inverse", help=sip_help)
+        age_help = (
+            f"Earliest age at which your projected portfolio meets or exceeds the required FIRE corpus "
+            f"with your current SIP ({fmt_inr(sip)}), annual lump sum ({fmt_inr(lump_annual)}), "
+            f"and {step_up:.1%} step-up."
+        )
+        if current_annual_expense == 0:
+            age_col.metric("Est. retirement age", "N/A", delta="Enter expenses", delta_color="off", help=age_help)
+        elif fire_age_found is not None:
+            years_diff = int(retirement_age - fire_age_found)
+            if years_diff > 0:
+                age_col.metric("Est. retirement age", f"Age {fire_age_found}", delta=f"{years_diff} yrs earlier than target", delta_color="normal", help=age_help)
+            elif years_diff == 0:
+                age_col.metric("Est. retirement age", f"Age {fire_age_found}", delta="Matches target age", delta_color="off", help=age_help)
+            else:
+                age_col.metric("Est. retirement age", f"Age {fire_age_found}", delta=f"-{-years_diff} yrs later than target", delta_color="normal", help=age_help)
+        else:
+            age_col.metric("Est. retirement age", f">{max_checked_age}", delta="Not reached in horizon", delta_color="off", help=age_help)
         if current_annual_expense == 0:
             st.warning("Enter categorized or monthly expenses to see whether the selected lifestyle can be funded.")
         elif ready:
-            st.success(f"At age {retirement_age}, the projected portfolio meets or exceeds the estimated corpus for this lifestyle. First modeled year meeting the target: {first_goal_year} (age {current_age + first_goal_year if first_goal_year is not None else '—'}).")
+            st.success(f"At age {retirement_age}, the projected portfolio meets or exceeds the estimated corpus for this lifestyle.")
         else:
             st.warning(f"At age {retirement_age}, the projected portfolio covers {coverage_pct:.1f}% of the estimated corpus. It is short by {fmt_inr(-surplus)} under these assumptions.")
    
@@ -991,22 +2015,6 @@ with main_col:
         # --- Early Retirement Age Analysis ---
         st.markdown("### 🎯 When Can You Retire Early? (FIRE Age Calculator)")
         st.caption("Automatically analyzes every future age to show when your compounding portfolio overtakes the required corpus.")
-        base_expense_tuples = [(e.annual_amount() / 12, inflation if e.annual_inflation is None else e.annual_inflation) for e in current_expense_items]
-        fire_age_found, fire_age_rows = earliest_fire_age_trajectory(
-            current_age=int(current_age),
-            max_retirement_age=int(max(retirement_age, current_age + 30)),
-            current_portfolio=investable_now,
-            monthly_sip=sip,
-            annual_lump_sum=lump_annual,
-            annual_step_up=step_up,
-            pre_return=net_pre_return,
-            post_return=net_post_return,
-            expense_streams_now=base_expense_tuples,
-            lifestyle_pct=lifestyle_pct,
-            retirement_years=int(retirement_years),
-            annual_ltcg_exemption=annual_ltcg_exemption,
-            ltcg_tax_rate=ltcg_tax_rate,
-        )
         if fire_age_found is not None:
             years_early = retirement_age - fire_age_found
             if years_early > 0:
@@ -1020,18 +2028,21 @@ with main_col:
 
         if fire_age_rows:
             with st.expander("📊 View Age-by-Age FIRE Readiness Breakdown", expanded=False):
-                fire_table = [
-                    {
+                fire_table = []
+                for r in fire_age_rows:
+                    r_sip = required_sip_for_corpus(
+                        r.corpus_needed, investable_now, r.years_to_fire, net_pre_return, step_up, lump_annual
+                    )
+                    fire_table.append({
                         "Age": r.age,
                         "Years away": f"{r.years_to_fire} yrs",
                         "Projected portfolio": fmt_inr(r.projected_portfolio),
                         "Corpus needed": fmt_inr(r.corpus_needed),
+                        "Est. SIP needed": fmt_inr(r_sip) if r_sip is not None else "N/A",
                         "Coverage": f"{r.coverage_pct:.1f}%",
                         "Surplus / Deficit": fmt_inr(r.surplus_or_gap),
                         "Status": "✅ Ready to Retire" if r.coverage_pct >= 100 else f"⏳ Needs {fmt_inr(-r.surplus_or_gap)} more",
-                    }
-                    for r in fire_age_rows
-                ]
+                    })
                 st.dataframe(fire_table, hide_index=True, use_container_width=True)
 
         st.markdown("### Monthly retirement withdrawal plan")
@@ -1047,12 +2058,28 @@ with main_col:
         retirement_basis_fraction = cost_basis_fraction(yearly_principal_bases[-1], projected)
         swp_basis_fraction = retirement_basis_fraction
         months_to_fund = retirement_years * 12
-        monthly_rows = project_monthly_swp(
-            swp_start, swp_streams, net_post_return, months_to_fund,
-            annual_ltcg_exemption=annual_ltcg_exemption,
-            ltcg_tax_rate=ltcg_tax_rate,
-            starting_cost_basis_fraction=swp_basis_fraction,
-        )
+        if use_phases and active_phases:
+            monthly_rows = project_phased_monthly_swp(
+                starting_balance=swp_start,
+                base_expenses=current_expense_items,
+                phases=active_phases,
+                current_age=int(current_age),
+                retirement_age=int(retirement_age),
+                annual_return=net_post_return,
+                general_inflation=inflation,
+                retirement_years=int(retirement_years),
+                lifestyle_pct=lifestyle_pct,
+                annual_ltcg_exemption=annual_ltcg_exemption,
+                ltcg_tax_rate=ltcg_tax_rate,
+                starting_cost_basis_fraction=swp_basis_fraction,
+            )
+        else:
+            monthly_rows = project_monthly_swp(
+                swp_start, swp_streams, net_post_return, months_to_fund,
+                annual_ltcg_exemption=annual_ltcg_exemption,
+                ltcg_tax_rate=ltcg_tax_rate,
+                starting_cost_basis_fraction=swp_basis_fraction,
+            )
         first_monthly_withdrawal = monthly_rows[0].withdrawal_required if monthly_rows else 0.0
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Monthly net spending", fmt_inr(retirement_spend / 12))
@@ -1101,6 +2128,8 @@ with main_col:
             "annual_spending_at_retirement_inr": retirement_spend,
             "fire_corpus_inr": retirement_corpus,
             "projected_portfolio_at_retirement_inr": projected,
+            "estimated_monthly_sip_needed_inr": estimated_sip,
+            "estimated_retirement_age": fire_age_found,
             "post_retirement_annual_return": net_post_return,
             "annual_ltcg_exemption_inr": annual_ltcg_exemption,
             "ltcg_tax_rate_pct": ltcg_tax_rate_pct,
@@ -1114,26 +2143,45 @@ with main_col:
         scenario_rows = []
         for scenario_name, direction in [("Worst case", -1), ("Base case", 0), ("Best case", 1)]:
             inflation_delta = -direction * inflation_change
-            scenario_expense = projected_annual_expense(current_expense_items, years, inflation, inflation_adjustment=inflation_delta) * lifestyle_pct / 100
-            scenario_streams = monthly_swp_streams(current_expense_items, years, inflation, lifestyle_pct, inflation_adjustment=inflation_delta)
             scenario_pre_return = max(-0.99, pre_return + direction * cagr_change)
             scenario_net_pre = return_after_fee_drag(scenario_pre_return, annual_fee_drag_pct)
             scenario_net_post = return_after_fee_drag(post_return, annual_fee_drag_pct)
             scenario_portfolio = project_portfolio(investable_now, sip, years, scenario_net_pre, step_up, lump_annual)
             scenario_principal = invested_principal_at_year(current, sip, years, step_up, lump_annual)
             scenario_basis_fraction = cost_basis_fraction(scenario_principal, scenario_portfolio)
-            scenario_corpus = required_monthly_swp_corpus(
-                scenario_streams, scenario_net_post, months_to_fund,
-                annual_ltcg_exemption=annual_ltcg_exemption,
-                ltcg_tax_rate=ltcg_tax_rate,
-                starting_cost_basis_fraction=scenario_basis_fraction,
-            )
-            scenario_plan = project_monthly_swp(
-                scenario_portfolio, scenario_streams, scenario_net_post, months_to_fund,
-                annual_ltcg_exemption=annual_ltcg_exemption,
-                ltcg_tax_rate=ltcg_tax_rate,
-                starting_cost_basis_fraction=scenario_basis_fraction,
-            )
+            if use_phases and active_phases:
+                scenario_expense = phased_annual_expense(
+                    base_expenses=current_expense_items,
+                    phases=active_phases,
+                    current_age=int(current_age),
+                    target_age=int(retirement_age),
+                    general_inflation=inflation,
+                    lifestyle_pct=lifestyle_pct,
+                    inflation_adjustment=inflation_delta,
+                )
+                scenario_corpus = phased_required_swp_corpus(
+                    base_expenses=current_expense_items,
+                    phases=active_phases,
+                    current_age=int(current_age),
+                    retirement_age=int(retirement_age),
+                    annual_return=scenario_net_post,
+                    general_inflation=inflation,
+                    retirement_years=int(retirement_years),
+                    lifestyle_pct=lifestyle_pct,
+                    annual_ltcg_exemption=annual_ltcg_exemption,
+                    ltcg_tax_rate=ltcg_tax_rate,
+                    starting_cost_basis_fraction=scenario_basis_fraction,
+                    inflation_adjustment=inflation_delta,
+                )
+            else:
+                scenario_expense = projected_annual_expense(current_expense_items, years, inflation, inflation_adjustment=inflation_delta) * lifestyle_pct / 100
+                scenario_streams = monthly_swp_streams(current_expense_items, years, inflation, lifestyle_pct, inflation_adjustment=inflation_delta)
+                scenario_corpus = required_monthly_swp_corpus(
+                    scenario_streams, scenario_net_post, months_to_fund,
+                    annual_ltcg_exemption=annual_ltcg_exemption,
+                    ltcg_tax_rate=ltcg_tax_rate,
+                    starting_cost_basis_fraction=scenario_basis_fraction,
+                )
             scenario_rows.append({
                 "Scenario": scenario_name,
                 "Annual spending": fmt_inr(scenario_expense),
@@ -1174,13 +2222,14 @@ with main_col:
                     st.rerun()
 
     elif page == "Wealth Multiplier":
-        st.subheader("🚀 Wealth Multiplier — Lump Sum vs SIP Analysis")
+        st.subheader("🚀 Wealth Multiplier — Lump Sum vs SIP & Combined Strategy")
         st.caption(
-            "Understand the true power of compounding in India. Compare how ₹1 lump sum grows versus ₹1/month SIP, "
-            "and see how stopping SIP after N years and leaving the corpus to compound to Year 25 multiplies your wealth."
+            "Understand the true power of compounding in India. Compare standalone ₹1 Lump Sum vs ₹1/month SIP, "
+            "and model your exact strategy: investing a lump sum at a given age and continuing an ongoing monthly SIP over time."
         )
 
-        wm_col1, wm_col2, wm_col3 = st.columns([1.5, 1.5, 2])
+        st.markdown("##### ⚙️ Horizon & Compounding Assumptions")
+        wm_col1, wm_col2, wm_col3 = st.columns(3)
         multiplier_cagr = wm_col1.number_input(
             "Assumed Annual CAGR (%)",
             min_value=1.0,
@@ -1190,65 +2239,182 @@ with main_col:
             key="wm_cagr_input",
             help="Expected long-term equity or portfolio CAGR. 12% is widely considered the historical benchmark for Indian equity indices (Nifty 50 / Sensex).",
         )
-        multiplier_target_year = wm_col2.number_input(
-            "Terminal Comparison Year",
-            min_value=10,
-            max_value=50,
-            value=25,
+        base_current_age = int(st.session_state.get("current_age", 30))
+        wm_current_age = wm_col2.number_input(
+            "Current / Starting Age",
+            min_value=18,
+            max_value=90,
+            value=base_current_age,
             step=1,
-            key="wm_target_year_input",
-            help="The benchmark year for the 'SIP → Lump Sum' column (default: 25 years).",
+            key="wm_current_age_input",
+            help="Age at Year 0 of the investment horizon.",
         )
-        wm_col3.info("💡 **Formula insight**: Column 4 demonstrates that building a solid corpus in your 20s/30s and letting it compound without new additions can yield massive returns by retirement.")
+        base_target_age = max(int(wm_current_age) + 10, int(st.session_state.get("retirement_age", 55)))
+        wm_target_age = wm_col3.number_input(
+            "Target Milestone / Retirement Age",
+            min_value=int(wm_current_age) + 1,
+            max_value=100,
+            value=base_target_age,
+            step=1,
+            key="wm_target_age_input",
+            help="Terminal milestone age for compounding comparison (e.g. retirement age).",
+        )
+        multiplier_target_year = int(wm_target_age - wm_current_age)
 
-        periods_to_show = [5, 8, 10, 12, 15, 18, 20, 22, 24, int(multiplier_target_year)]
-        # Filter duplicates and sort
-        periods_to_show = sorted(list(set(periods_to_show)))
-        rows = wealth_multiplier_table(multiplier_cagr, periods_to_show, target_year=int(multiplier_target_year))
+        st.markdown("##### 💼 Lump Sum + Continued SIP Strategy Parameters")
+        st.caption("Customize your use case: Invest a lump sum at an initial or future age, and continue monthly SIP contributions.")
+        s_col1, s_col2, s_col3 = st.columns(3)
+        default_lump = int(st.session_state.get("current_portfolio", 500000)) if st.session_state.get("current_portfolio", 0) > 0 else 500000
+        wm_lump_amount = rupee_input("Lump Sum Amount (₹)", value=default_lump, min_value=0, key="wm_lump_amount_input", container=s_col1)
+        wm_lump_age = s_col2.number_input(
+            "Lump Sum Investment Age",
+            min_value=int(wm_current_age),
+            max_value=int(wm_target_age),
+            value=int(wm_current_age),
+            step=1,
+            key="wm_lump_age_input",
+            help="Age at which the lump sum is deployed (default: Current Age).",
+        )
+        default_sip = int(st.session_state.get("monthly_sip", 25000)) if st.session_state.get("monthly_sip", 0) > 0 else 25000
+        wm_monthly_sip = rupee_input("Monthly SIP Amount (₹)", value=default_sip, min_value=0, key="wm_monthly_sip_input", container=s_col3)
 
-        # Display table formatted cleanly
-        table_display = [
-            {
-                "Period": r["Period"],
-                "Lump Sum": r["Lump Sum"],
-                "SIP": r["SIP"],
-                "Lump Sum ÷ SIP": r["Lump Sum ÷ SIP"],
-                f"SIP → Lump Sum to Year {int(multiplier_target_year)}": r[f"SIP → Lump Sum to Year {int(multiplier_target_year)}"],
-            }
-            for r in rows
-        ]
-        st.dataframe(table_display, hide_index=True, use_container_width=True)
+        s2_col1, s2_col2, s2_col3 = st.columns(3)
+        wm_sip_start_age = s2_col1.number_input(
+            "SIP Starts at Age",
+            min_value=int(wm_current_age),
+            max_value=int(wm_target_age),
+            value=int(wm_current_age),
+            step=1,
+            key="wm_sip_start_age_input",
+            help="Age at which monthly SIP contributions begin (e.g. immediately or after lump sum).",
+        )
+        wm_sip_end_age = s2_col2.number_input(
+            "SIP Continues Until Age",
+            min_value=int(wm_sip_start_age),
+            max_value=int(wm_target_age),
+            value=int(wm_target_age),
+            step=1,
+            key="wm_sip_end_age_input",
+            help="Age at which monthly SIP contributions stop (corpus continues compounding to target age).",
+        )
+        wm_step_up_pct = s2_col3.number_input(
+            "Annual SIP Step-Up (%)",
+            min_value=0.0,
+            max_value=30.0,
+            value=0.0,
+            step=1.0,
+            key="wm_step_up_input",
+            help="Percentage by which your monthly SIP amount increases every 12 months.",
+        )
+
+        periods_to_show = [5, 8, 10, 12, 15, 18, 20, 22, 24, multiplier_target_year]
+        periods_to_show = sorted(list(set(p for p in periods_to_show if 0 < p <= multiplier_target_year)))
+        if multiplier_target_year not in periods_to_show:
+            periods_to_show.append(multiplier_target_year)
+            periods_to_show.sort()
+
+        rows = wealth_multiplier_table(
+            cagr_pct=multiplier_cagr,
+            periods=periods_to_show,
+            target_year=multiplier_target_year,
+            current_age=int(wm_current_age),
+            lump_sum_amount=float(wm_lump_amount),
+            lump_sum_age=int(wm_lump_age),
+            monthly_sip=float(wm_monthly_sip),
+            sip_start_age=int(wm_sip_start_age),
+            sip_end_age=int(wm_sip_end_age),
+            annual_step_up_pct=float(wm_step_up_pct),
+        )
+
+        # Terminal KPI metrics at target age
+        last_row = rows[-1] if rows else {}
+        st.markdown(f"#### 🎯 Outcomes at Target Age {wm_target_age} ({multiplier_target_year} Years Horizon)")
+        m_c1, m_c2, m_c3, m_c4 = st.columns(4)
+        m_c1.metric("Lump Sum Alone", last_row.get("Lump Sum", "0×"), help="Multiplier for ₹1 lump sum held for the entire horizon.")
+        m_c2.metric("SIP Alone", last_row.get("SIP", "0×"), help="Multiplier for ₹1/month SIP continued across the horizon.")
+        m_c3.metric(
+            "Lump Sum + Continued SIP",
+            last_row.get("Lump Sum + Continued SIP", "0×"),
+            delta=f"{last_row.get('_combined_mult_num', 0):.2f}× your money",
+            help="How many times your combined invested capital multiplies to by target age.",
+        )
+        m_c4.metric(
+            "Projected Corpus",
+            fmt_inr(last_row.get("_portfolio_value_num", 0)),
+            delta=f"Invested {fmt_inr(last_row.get('_total_invested_num', 0))}",
+            help="Total accumulated portfolio value vs total money invested.",
+        )
+
+        # Tabbed display for Multipliers and Detailed Rupee Breakdown
+        tab_mult, tab_rupees = st.tabs(["📊 Wealth Multipliers (Times Your Money)", "💰 Rupee Breakdown (Invested vs Corpus)"])
+
+        with tab_mult:
+            table_display_mult = [
+                {
+                    "Period (Age)": r["Period (Age)"],
+                    "Lump Sum Alone": r["Lump Sum"],
+                    "SIP Alone": r["SIP"],
+                    "Lump Sum ÷ SIP": r["Lump Sum ÷ SIP"],
+                    f"SIP (N yrs) → Compounds to Age {wm_target_age}": r[f"SIP → Lump Sum to Year {multiplier_target_year}"],
+                    "Lump Sum + Continued SIP": r["Lump Sum + Continued SIP"],
+                }
+                for r in rows
+            ]
+            st.dataframe(table_display_mult, hide_index=True, use_container_width=True)
+
+        with tab_rupees:
+            table_display_rupees = [
+                {
+                    "Period (Age)": r["Period (Age)"],
+                    "Lump Sum Invested": fmt_inr(r["_lump_inv_num"]),
+                    "SIP Invested": fmt_inr(r["_sip_inv_num"]),
+                    "Total Invested": fmt_inr(r["_total_invested_num"]),
+                    "Portfolio Value": fmt_inr(r["_portfolio_value_num"]),
+                    "Wealth Gain": fmt_inr(r["_wealth_gain_num"]),
+                    "Wealth Multiplier": r["Lump Sum + Continued SIP"],
+                }
+                for r in rows
+            ]
+            st.dataframe(table_display_rupees, hide_index=True, use_container_width=True)
 
         # Multiplier bar/line chart
         wm_fig = go.Figure()
-        periods_num = [r["_period_years"] for r in rows]
+        periods_label = [r["Period (Age)"] for r in rows]
         lump_vals = [r["_lump_num"] for r in rows]
         sip_vals = [r["_sip_num"] for r in rows]
         sip_to_lump_vals = [r["_sip_to_lump_num"] for r in rows]
+        comb_vals = [r["_combined_mult_num"] for r in rows]
 
         wm_fig.add_trace(go.Bar(
-            x=[f"{p} yrs" for p in periods_num],
+            x=periods_label,
             y=lump_vals,
-            name="Lump Sum Multiplier",
+            name="Lump Sum Alone (×)",
             marker_color="#10b981",
         ))
         wm_fig.add_trace(go.Bar(
-            x=[f"{p} yrs" for p in periods_num],
+            x=periods_label,
             y=sip_vals,
-            name="SIP Multiplier",
+            name="SIP Alone (×)",
             marker_color="#6366f1",
         ))
         wm_fig.add_trace(go.Scatter(
-            x=[f"{p} yrs" for p in periods_num],
-            y=sip_to_lump_vals,
-            name=f"SIP → Lump Sum to Year {int(multiplier_target_year)}",
+            x=periods_label,
+            y=comb_vals,
+            name="Lump Sum + Continued SIP (×)",
             mode="lines+markers",
-            line={"color": "#f59e0b", "width": 3},
-            yaxis="y",
+            line={"color": "#0891b2", "width": 3.5},
+            marker={"size": 8, "color": "#0891b2"},
+        ))
+        wm_fig.add_trace(go.Scatter(
+            x=periods_label,
+            y=sip_to_lump_vals,
+            name=f"SIP (N yrs) → Compounds to Age {wm_target_age}",
+            mode="lines+markers",
+            line={"color": "#f59e0b", "width": 2.5, "dash": "dash"},
         ))
         wm_fig.update_layout(
             title=f"Wealth Multiplier Comparison at {multiplier_cagr:.1f}% CAGR",
-            xaxis_title="Investment Horizon",
+            xaxis_title="Investment Horizon (Milestone Age)",
             yaxis_title="Multiplier (×)",
             barmode="group",
             template="plotly_white",
@@ -1257,13 +2423,14 @@ with main_col:
         )
         st.plotly_chart(wm_fig, use_container_width=True)
 
-        with st.expander("📖 How to read this table"):
+        with st.expander("📖 How to read this table and interpret your strategy"):
             st.markdown(
                 f"""
-                - **Lump Sum**: If you invest ₹1,00,000 today at **{multiplier_cagr:.1f}% CAGR**, it multiplies by this factor. (e.g. after 25 years, ₹1 Lakh becomes ₹{rows[-1]['_lump_num']:.2f} Lakhs).
-                - **SIP**: If you invest ₹10,000 every month for *N* years, your total invested capital grows by this factor.
+                - **Lump Sum Alone**: If you invest ₹1,00,000 today at **{multiplier_cagr:.1f}% CAGR**, it multiplies by this factor. (e.g. after {multiplier_target_year} years, ₹1 Lakh becomes ₹{rows[-1]['_lump_num']:.2f} Lakhs).
+                - **SIP Alone**: If you invest ₹10,000 every month for *N* years, your total invested capital grows by this factor.
                 - **Lump Sum ÷ SIP**: Shows that lumpsum money deployed right at the beginning enjoys more compounding time than money drip-fed via SIP.
-                - **SIP → Lump Sum to Year {int(multiplier_target_year)}**: The "Early Retirement / Coast FIRE" superpower. If you do an SIP for just 5 years, then **stop contributing entirely** and let the money sit for the remaining 20 years, your total invested money will multiply by **{rows[0]['_sip_to_lump_num']:.2f}×** by Year {int(multiplier_target_year)}!
+                - **SIP → Lump Sum to Age {wm_target_age}**: The "Early Retirement / Coast FIRE" superpower. If you do an SIP for just 5 years, then **stop contributing entirely** and let the money sit until Age {wm_target_age}, your total invested money will multiply by **{rows[0]['_sip_to_lump_num']:.2f}×**!
+                - **Lump Sum + Continued SIP (Your Strategy)**: Demonstrates the combined compounding power of deploying an initial lump sum at Age {wm_lump_age} (₹{fmt_inr(wm_lump_amount)}) and continuing a monthly SIP of ₹{fmt_inr(wm_monthly_sip)} from Age {wm_sip_start_age}. At Age {wm_target_age}, your total invested money of **₹{fmt_inr(last_row.get('_total_invested_num', 0))}** multiplies by **{last_row.get('Lump Sum + Continued SIP', '0×')}** to become **₹{fmt_inr(last_row.get('_portfolio_value_num', 0))}**!
                 """
             )
 
@@ -1453,50 +2620,165 @@ with main_col:
                     "inflation": chosen_goal_preset["inflation"],
                     "return": chosen_goal_preset["return"],
                 })
+                st.session_state.pop("goals_data_editor", None)
                 st.success(f"Added '{chosen_goal_preset['name']}' to goals!")
                 st.rerun()
 
         if st.session_state.goals:
-            for index, goal in enumerate(st.session_state.goals):
-                future_cost = goal_future_cost(goal["cost"], goal["years"], goal["inflation"])
+            try:
+                saved_goals = load_goals()
+            except sqlite3.Error as exc:
+                saved_goals = []
+                st.session_state.goal_db_load_error = str(exc)
+            if st.session_state.goals == saved_goals:
+                st.caption(f"{len(saved_goals)} goal entries loaded from the local SQLite database at {DATABASE_PATH.name}.")
+            else:
+                st.info("You have unsaved goal changes. Save them to keep these entries after restarting the app.")
+            st.markdown("#### Saved goals (Editable)")
+            st.caption("💡 Edit goal names, categories, beneficiaries, costs, timelines, inflation, and return rates directly in the table. Use the table controls to add or delete rows.")
+
+            import pandas as pd
+
+            all_goal_categories = list(dict.fromkeys(
+                goal_categories + [str(g.get("category", "")).strip() for g in st.session_state.goals if str(g.get("category", "")).strip()]
+            ))
+
+            goal_rows_data = []
+            for g in st.session_state.goals:
+                cost = float(g.get("cost", 0))
+                years = float(g.get("years", 1))
+                inf = float(g.get("inflation", 0.06))
+                ret = float(g.get("return", 0.06))
+                future_cost = goal_future_cost(cost, years, inf)
                 try:
-                    monthly_needed = monthly_sip_for_target(future_cost, goal["years"], goal["return"])
-                    monthly_text = fmt_inr(monthly_needed)
+                    monthly_needed = monthly_sip_for_target(future_cost, years, ret)
                 except ValueError:
-                    monthly_text = "Set a future date"
-                cols = st.columns([1.5, 1, 1, 1, 1, 0.7])
-                cols[0].write(f"**{goal['name']}**\n\n{goal['category']}" + (f" · {goal['beneficiary']}" if goal["beneficiary"] else ""))
-                cols[1].write(f"Target in {goal['years']:g} years")
-                cols[2].write(f"Future cost\n\n{fmt_inr(future_cost)}")
-                cols[3].write(f"Inflation\n\n{goal['inflation']:.1%}")
-                cols[4].write(f"Monthly SIP from zero\n\n{monthly_text}")
-                if cols[5].button("Remove", key=f"remove_goal_{index}"):
-                    st.session_state.goals.pop(index)
-                    st.rerun()
+                    monthly_needed = 0.0
+                cat = str(g.get("category", "Other")).strip() or "Other"
+                if cat not in all_goal_categories:
+                    all_goal_categories.append(cat)
+
+                goal_rows_data.append({
+                    "Goal Name": str(g.get("name", "")),
+                    "Category": cat,
+                    "Beneficiary": str(g.get("beneficiary", "")),
+                    "Cost Today (₹)": int(round(cost)),
+                    "Timeline (Yrs)": int(round(years)),
+                    "Inflation (%)": round(inf * 100, 1),
+                    "Return (%)": round(ret * 100, 1),
+                    "Future Cost (₹)": int(round(future_cost)),
+                    "Monthly SIP (₹)": int(round(monthly_needed)),
+                })
+
+            df_goals = pd.DataFrame(goal_rows_data)
+            st.data_editor(
+                df_goals,
+                column_config={
+                    "Goal Name": st.column_config.TextColumn("Goal Name", required=True, width="medium"),
+                    "Category": st.column_config.SelectboxColumn(
+                        "Category",
+                        options=all_goal_categories,
+                        required=True,
+                        width="small",
+                    ),
+                    "Beneficiary": st.column_config.TextColumn("Beneficiary", width="small", help="For whom this goal is intended (e.g. Child, Self, Family)"),
+                    "Cost Today (₹)": st.column_config.NumberColumn(
+                        "Cost Today (₹)",
+                        min_value=0,
+                        step=10000,
+                        format="₹ %,d",
+                        width="medium",
+                        required=True,
+                    ),
+                    "Timeline (Yrs)": st.column_config.NumberColumn(
+                        "Timeline (Yrs)",
+                        min_value=0,
+                        max_value=100,
+                        step=1,
+                        format="%d yrs",
+                        width="small",
+                        required=True,
+                    ),
+                    "Inflation (%)": st.column_config.NumberColumn(
+                        "Inflation (%)",
+                        min_value=-99.0,
+                        max_value=100.0,
+                        step=0.5,
+                        format="%.1f%%",
+                        width="small",
+                        required=True,
+                    ),
+                    "Return (%)": st.column_config.NumberColumn(
+                        "Return (%)",
+                        help="Expected annual return on investments earmarked for this goal",
+                        min_value=-99.0,
+                        max_value=100.0,
+                        step=0.5,
+                        format="%.1f%%",
+                        width="small",
+                        required=True,
+                    ),
+                    "Future Cost (₹)": st.column_config.NumberColumn(
+                        "Future Cost (₹)",
+                        help="Estimated future cost at target timeline with inflation",
+                        format="₹ %,d",
+                        disabled=True,
+                        width="medium",
+                    ),
+                    "Monthly SIP (₹)": st.column_config.NumberColumn(
+                        "Monthly SIP (₹)",
+                        help="Monthly SIP required from today to achieve future cost at given return",
+                        format="₹ %,d",
+                        disabled=True,
+                        width="medium",
+                    ),
+                },
+                num_rows="dynamic",
+                use_container_width=True,
+                key="goals_data_editor",
+                on_change=on_goals_data_editor_change,
+            )
+
+            total_today_cost = sum(g["cost"] for g in st.session_state.goals)
+            total_future_cost = sum(goal_future_cost(g["cost"], g["years"], g["inflation"]) for g in st.session_state.goals)
+            total_monthly_sip = 0.0
+            for g in st.session_state.goals:
+                fc = goal_future_cost(g["cost"], g["years"], g["inflation"])
+                try:
+                    total_monthly_sip += monthly_sip_for_target(fc, g["years"], g["return"])
+                except ValueError:
+                    pass
+
+            g_col1, g_col2, g_col3 = st.columns(3)
+            g_col1.metric("Total cost (today's ₹)", fmt_inr(total_today_cost))
+            g_col2.metric("Total inflated future cost", fmt_inr(total_future_cost))
+            g_col3.metric("Combined monthly SIP needed", fmt_inr(total_monthly_sip))
         else:
-            st.info("No goals added yet.")
+            st.info("No goals added yet. Add a goal above or choose an Indian milestone preset to populate your plan.")
         save_goal_col, reload_goal_col = st.columns(2)
         if save_goal_col.button("Save goals permanently", type="primary"):
             try:
                 save_goals(st.session_state.goals)
+                st.session_state.goal_db_load_error = None
                 st.success(f"Saved {len(st.session_state.goals)} goals to the local SQLite database.")
             except (OSError, sqlite3.Error) as exc:
                 st.error(f"Could not save goals: {exc}")
         if reload_goal_col.button("Reload saved goals"):
             try:
                 st.session_state.goals = load_goals()
+                st.session_state.pop("goals_data_editor", None)
                 st.rerun()
             except (OSError, sqlite3.Error, ValueError) as exc:
                 st.error(f"Could not reload saved goals: {exc}")
    
 # -------------------------------------------------------------
-# FLOATING DOCKED ASSISTANT WIDGET (Exact Ask ILA layout)
+# FLOATING DOCKED ASSISTANT WIDGET (AI Planner layout)
 # -------------------------------------------------------------
 if st.session_state.get("assistant_open", True):
     is_min = st.session_state.get("assistant_minimized", True)
     is_max = st.session_state.get("assistant_maximized", False)
 
-    # Size based on Ask ILA docking state
+    # Size based on docking state
     if is_min:
         win_width = "300px"
         win_height = "52px"
@@ -1504,7 +2786,7 @@ if st.session_state.get("assistant_open", True):
         win_width = "min(920px, 94vw)"
         win_height = "90vh"
     else:
-        # Standard open chat window matching Ask ILA screenshot
+        # Standard open chat window
         win_width = "390px"
         win_height = "640px"
 
@@ -1526,7 +2808,7 @@ if st.session_state.get("assistant_open", True):
           div[data-testid="stVerticalBlock"]:has(> div#floating-assistant-anchor) > div:first-child {{
             display: none !important;
           }}
-          .ila-brand-banner {{
+          .ai-planner-brand-banner {{
             background: #0072ce;
             color: #ffffff;
             padding: 10px 14px;
@@ -1543,27 +2825,27 @@ if st.session_state.get("assistant_open", True):
     )
 
     with st.container():
-        # Header Bar matching SBI Card Ask ILA
+        # Header Bar
         if is_min:
             min_col1, min_col2 = st.columns([4.2, 1.8])
             with min_col1:
                 st.markdown(
                     f"<div style='font-size:14px;font-weight:800;color:#0072ce;display:flex;align-items:center;gap:6px;padding-top:3px;'>"
-                    f"<span style='background:#0072ce;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:900;'>ASK</span>"
-                    f"<span style='letter-spacing:0.03em;'>ILA</span>"
+                    f"<span style='background:#0072ce;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:900;'>AI</span>"
+                    f"<span style='letter-spacing:0.03em;'>PLANNER</span>"
                     f"<span style='font-size:11px;font-weight:600;color:#64748b;'>· {chat_scope}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
             with min_col2:
-                st.button("💬 Chat", key="btn_open_docked_chat", help="Open Ask ILA Assistant", on_click=toggle_minimize_assistant, use_container_width=True)
+                st.button("💬 Chat", key="btn_open_docked_chat", help="Open AI Planner Assistant", on_click=toggle_minimize_assistant, use_container_width=True)
         else:
             h_col1, h_col2, h_col3, h_col4 = st.columns([5.2, 1.2, 1.2, 1.2])
             with h_col1:
                 st.markdown(
                     f"<div style='font-size:15px;font-weight:800;color:#0072ce;display:flex;align-items:center;gap:6px;padding-top:4px;'>"
-                    f"<span style='background:#0072ce;color:#fff;padding:2px 7px;border-radius:4px;font-size:12px;font-weight:900;'>ASK</span>"
-                    f"<span style='letter-spacing:0.02em;'>FIRE ILA</span>"
+                    f"<span style='background:#0072ce;color:#fff;padding:2px 7px;border-radius:4px;font-size:12px;font-weight:900;'>AI</span>"
+                    f"<span style='letter-spacing:0.02em;'>PLANNER</span>"
                     f"<span style='font-size:11px;font-weight:600;background:rgba(0,114,206,0.12);color:#0072ce;padding:2px 6px;border-radius:10px;'>{chat_scope}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
@@ -1632,13 +2914,13 @@ if st.session_state.get("assistant_open", True):
                     st.markdown(
                         f"""
                         <div style='background:linear-gradient(135deg, #0072ce 0%, #38bdf8 100%);padding:14px;border-radius:12px;color:white;margin-bottom:12px;text-align:center;'>
-                          <div style='font-size:1.6rem;'>👩‍💼 <b>ASK FIRE ILA</b></div>
-                          <div style='font-size:0.85rem;margin-top:4px;opacity:0.95;'>Hello! I am ILA, your Indian FIRE & Financial Planning Live Assistant.</div>
+                          <div style='font-size:1.6rem;'>🤖 <b>AI PLANNER</b></div>
+                          <div style='font-size:0.85rem;margin-top:4px;opacity:0.95;'>Hello! I am your AI Planner, your Indian FIRE & Financial Planning Assistant.</div>
                         </div>
                         """,
                         unsafe_allow_html=True,
                     )
-                    # Quick Suggestion Pills (matching Ask ILA image buttons)
+                    # Quick Suggestion Pills
                     st.caption("Quick actions:")
                     q_col1, q_col2 = st.columns(2)
                     if q_col1.button("🎯 Earliest Retirement Age?", key="quick_q1", use_container_width=True):

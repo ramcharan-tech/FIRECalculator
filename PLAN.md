@@ -76,6 +76,12 @@ Build a Python web app that helps a person or household in India estimate whethe
 - **Feature 5 implemented:** combined accumulation and retirement planning into one section; added local save/load defaults that restore expenses, goals, assumptions, and return to the combined calculator with charts recalculated.
 - **Feature 6 implemented:** free-text spending categories, one-time replacement-life annualization, category inflation horizon table and trajectory chart, integer rupee inputs, and local SQLite expense persistence/reload.
 - **Feature 7 implemented:** removed the low-value Overview page and replaced radio navigation with a styled active-state sidebar menu; moved JSON portability tools into an optional backup expander.
+- **Feature 8 implemented:** fixed early retirement trajectory sweep to accurately incorporate Section 112A LTCG tax and invested cost basis, aligning earliest FIRE age across target-age and trajectory analysis.
+- **Feature 9 implemented:** converted saved goals into an editable in-place table using `st.data_editor`, complete with dynamic row addition/removal, real-time recalculation of future costs and monthly SIPs, and SQLite persistence.
+- **Feature 10 implemented:** rebranded floating docked assistant from ILA to AI Planner.
+- **Feature 11 implemented:** added comprehensive unit test suite in `tests/` covering investment calculations, early retirement trajectories, cost basis fractions, and milestone goal calculations.
+- **Feature 12 implemented:** resolved Streamlit `st.data_editor` lag where goal table edits required editing a second time to reflect in computed columns and session state; added `on_goals_data_editor_change` callback without writing to read-only widget keys (`st.session_state['goals_data_editor']`).
+- **Feature 13 implemented:** expanded Wealth Multiplier calculator with custom strategy parameters (`current_age`, `target_age`, `lump_sum_amount`, `lump_sum_age`, `monthly_sip`, `sip_start_age`, `sip_end_age`, `annual_step_up_pct`) and columns (`Lump Sum + Continued SIP (×)`, `Total Invested`, `Portfolio Value`, `Wealth Gain`) plus tabbed tables and interactive Plotly comparison chart. All 11 unit tests passing.
 - **Still open:** statutory Indian tax rules, asset-class/account-level investment and tax treatment, household/dependent modeling beyond goal beneficiaries, and saved user profiles/cloud sync. Those need the tax profile, investment scope, and privacy/deployment decisions below.
 
 ## Decisions needed before implementation

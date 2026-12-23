@@ -15,8 +15,8 @@ Designed specifically for Indian investors and families, it models Indian rupee 
   - Built-in expense archetypes for Tier-1 & Tier-2 cities (Metro Family, DINK, Young Professional, etc.).
 
 - **Comprehensive Modules**:
-  - **Spending & Lifestyle**: Categorized recurring and amortized one-time expenses, inflation trajectories, and essential vs. discretionary split.
-  - **Milestone Goals**: Target timeline planning for child education, house down payments, weddings, vehicle upgrades, and travel.
+  - **Spending & Lifestyle**: Categorized recurring and amortized one-time expenses, interactive data editor, inflation trajectories, and essential vs. discretionary split.
+  - **Milestone Goals**: Target timeline planning for child education, house down payments, weddings, vehicle upgrades, and travel, with an interactive in-place data editor and real-time SIP projections.
   - **Investments & Retirement**: Interactive calculation of target corpus, safe withdrawal rates, and real-time gap analysis.
   - **SWP Monte Carlo / Longevity Simulator**: Month-by-month Systematic Withdrawal Plan cash flow projections, testing corpus survival across varying life expectancies.
   - **Utilities**: Fast CAGR and dated cash-flow XIRR calculators.
@@ -137,6 +137,7 @@ FIRECalculator/
 │   ├── india_presets.py     # Preset loaders and category inflation definitions
 │   ├── assistant.py         # LangGraph AI agent and section analysis tools
 │   └── storage.py           # SQLite local persistence engine
+├── tests/                   # Deterministic test suite for calculation engine
 └── README.md
 ```
 
